@@ -719,8 +719,9 @@ export function selectionProblem(plan, agentDir) {
 
 /*
  * Pi's extension loader hands an extension its own modules under more names than the packages have: the names Pi's packages
- * had before they were @earendil-works' (@mariozechner/pi-*), @sinclair/typebox for typebox, and the root of pi-ai for its
- * compat entry, which keeps the old global API (packages/coding-agent/src/core/extensions/virtual-modules.ts, VIRTUAL_MODULES,
+ * had before they were @earendil-works' (@mariozechner/pi-*), @sinclair/typebox for typebox, and the root of pi-ai and its
+ * compat entry for the coding agent's view of it: the compat entry, which keeps the old global API, plus TypeBox's `Type`
+ * (packages/coding-agent/src/core/extensions/pi-ai-extension-view.ts; virtual-modules.ts, VIRTUAL_MODULES,
  * and loader.ts, getAliases). An extension that imports `matchesKey` from "@mariozechner/pi-tui" or `getModel` from
  * "@earendil-works/pi-ai" works loaded from its files. The build resolves names as Node does instead: it finds no
  * @mariozechner/pi-tui and stops (#174), and gives the pi-ai root's own entry, which has no `getModel`.
@@ -732,10 +733,11 @@ export function selectionProblem(plan, agentDir) {
 
 /** Each name Pi's loader resolves to a module of another name, and that name (VIRTUAL_MODULES). */
 export const PI_MODULE_ALIASES = {
-	"@earendil-works/pi-ai": "@earendil-works/pi-ai/compat",
+	"@earendil-works/pi-ai": "@earendil-works/pi-coding-agent/pi-ai-extension-view",
+	"@earendil-works/pi-ai/compat": "@earendil-works/pi-coding-agent/pi-ai-extension-view",
 	"@mariozechner/pi-agent-core": "@earendil-works/pi-agent-core",
-	"@mariozechner/pi-ai": "@earendil-works/pi-ai/compat",
-	"@mariozechner/pi-ai/compat": "@earendil-works/pi-ai/compat",
+	"@mariozechner/pi-ai": "@earendil-works/pi-coding-agent/pi-ai-extension-view",
+	"@mariozechner/pi-ai/compat": "@earendil-works/pi-coding-agent/pi-ai-extension-view",
 	"@mariozechner/pi-ai/models": "@earendil-works/pi-ai/models",
 	"@mariozechner/pi-ai/oauth": "@earendil-works/pi-ai/oauth",
 	"@mariozechner/pi-ai/providers/all": "@earendil-works/pi-ai/providers/all",
@@ -943,7 +945,8 @@ export function rewriteCopy(source, file) {
 				new RegExp(
 					[
 						`\\b(?:const|let|var|function|class)\\s+${name}\\b`,
-						`(?<![.\\w$])${name}\\s*=(?![=>])`,
+						// (Not a property or a private name: `this.#require = ...` declares nothing the module calls.)
+						`(?<![.#\\w$])${name}\\s*=(?![=>])`,
 						`\\bimport\\s*(?:\\*\\s*as\\s+)?${name}\\b`,
 						`\\bimport\\s*\\{[^}]*\\b${name}\\b`,
 						`[(,]\\s*${name}\\s*(?:[,=][^()]*)?\\)\\s*(?::[^=;{]*)?(?:=>|\\{)`,
@@ -1142,8 +1145,8 @@ export function rewriteCopy(source, file) {
 			const start = i;
 			for (i++; i < length && isWordChar(source[i]); i++);
 			const word = source.slice(start, i);
-			// (Not after a `.`: `x.import` is a property, not the keyword.)
-			const property = previous.kind === "punctuator" && previous.text === ".";
+			// (Not after a `.` or a `#`: `x.import` is a property and `this.#require` a private name, not the keyword.)
+			const property = previous.kind === "punctuator" && (previous.text === "." || previous.text === "#");
 			/** Replaces `source` from `start` to `end` with `code`, and goes on after it, `previous` being a value. */
 			const replace = (end, code) => {
 				// (Followed by the line breaks it spanned, if any, so that line numbers stay as they were.)
@@ -1221,8 +1224,9 @@ const isScript = (name) => /\.(?:[cm]?[jt]s|[jt]sx)$/.test(name) && !/\.d\.[cm]?
 
 /**
  * Rewrites every script of `staged`, a copy of `original`, as the build is to have it (rewriteCopy): `import.meta` pinned
- * to the file it was copied from, and Pi's other names for its modules replaced. `original` is the path as Pi finds it, not
- * resolved through links: Pi loads an extension by that path, and so do the modules it imports.
+ * to the file it was copied from, and Pi's other names for its modules replaced. Each file is pinned to its real path,
+ * resolved through links: Pi's loader imports an extension by its real path (core/extensions/loader.ts, upstream #8112), and
+ * the modules it imports resolve from there (/var is /private/var on macOS).
  */
 function rewriteCopies(staged, original) {
 	for (const entry of readdirSync(staged, { withFileTypes: true })) {
@@ -1239,7 +1243,8 @@ function rewriteCopies(staged, original) {
 		const source = bytes.toString("utf8");
 		// (A file that is not UTF-8 is left as it is rather than rewritten with replacement characters.)
 		if (!Buffer.from(source, "utf8").equals(bytes)) continue;
-		const rewritten = rewriteCopy(source, join(original, entry.name));
+		const file = join(original, entry.name);
+		const rewritten = rewriteCopy(source, existsSync(file) ? realpathSync(file) : file);
 		if (rewritten === source) continue;
 		// (A copy keeps its file's mode, and an installed file may be read-only.)
 		chmodSync(path, statSync(path).mode | 0o200);

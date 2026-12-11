@@ -106,9 +106,15 @@ export function getCurrentSystemPrompt(messages: TranscriptMessages): string {
  * system message leads, and every later system message is dropped.
  */
 export function collapseSystemMessages(context: TranscriptContext): TranscriptContext {
-	const head = getCurrentSystemMessage(context.messages);
-	const messages = context.messages.filter((message) => message.role !== "system");
-	return { messages: head ? [head, ...messages] : messages } as TranscriptContext;
+	const system: SystemMessage[] = [];
+	const messages = context.messages.filter((message) => {
+		if (message.role !== "system") return true;
+		system.push(message);
+		return false;
+	});
+	const head = getCurrentSystemMessage(system);
+	if (head) messages.unshift(head);
+	return { messages } as TranscriptContext;
 }
 
 /** Keep later system messages in place when the model accepts them; otherwise collapse them. */
@@ -133,7 +139,7 @@ export function toToolDeclaration(tool: Tool): Tool {
  * Whether two tools declare the same interface to the model.
  *
  * Both sides go through {@link toToolDeclaration} first: its JSON round-trip drops the
- * typebox symbol keys and `undefined` fields that a structural comparison would see, and
+ * schema metadata keys (TypeBox's non-enumerable kind marks) and `undefined` fields that a structural comparison would see, and
  * builds both objects with the same key order, so comparing the serialized declarations
  * is exact. This avoids a deep-equal dependency in a browser-safe package.
  */

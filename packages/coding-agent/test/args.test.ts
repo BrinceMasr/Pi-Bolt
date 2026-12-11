@@ -428,6 +428,14 @@ describe("parseArgs", () => {
 		});
 	});
 
+	describe("--herdr-pi flag", () => {
+		test("parses --herdr-pi as a known flag, not an extension flag", () => {
+			const result = parseArgs(["--herdr-pi"]);
+			expect(result.herdrPi).toBe(true);
+			expect(result.unknownFlags.size).toBe(0);
+		});
+	});
+
 	describe("--tui-mode flag", () => {
 		test.each(["regular", "fullscreen"] as const)("parses %s mode", (mode) => {
 			const result = parseArgs(["--tui-mode", mode]);
@@ -614,5 +622,62 @@ describe("missingExtensionPaths", () => {
 	test("returns nothing when no extension was given", () => {
 		expect(missingExtensionPaths(undefined)).toEqual([]);
 		expect(missingExtensionPaths([])).toEqual([]);
+	});
+});
+
+describe("parseArgs resumeFlags", () => {
+	test("records restriction and resource flags as typed, in order, with their values", () => {
+		const result = parseArgs([
+			"-t",
+			"read,grep",
+			"--no-extensions",
+			"-e",
+			"./ext.ts",
+			"--extension",
+			"/abs/other.ts",
+			"--skill",
+			"./skills",
+			"--append-system-prompt",
+			"Be terse",
+			"-na",
+		]);
+
+		expect(result.resumeFlags).toEqual([
+			"-t",
+			"read,grep",
+			"--no-extensions",
+			"-e",
+			"./ext.ts",
+			"--extension",
+			"/abs/other.ts",
+			"--skill",
+			"./skills",
+			"--append-system-prompt",
+			"Be terse",
+			"-na",
+		]);
+	});
+
+	test("leaves out flags kept in the session, session pickers, secrets, cosmetics and messages", () => {
+		const result = parseArgs([
+			"--model",
+			"sonnet",
+			"--thinking",
+			"high",
+			"--api-key",
+			"secret",
+			"--session",
+			"abc",
+			"-c",
+			"--offline",
+			"--tools",
+			"read",
+			"@notes.md",
+			"hello",
+			"--",
+			"--no-tools",
+		]);
+
+		expect(result.resumeFlags).toEqual(["--tools", "read"]);
 	});
 });

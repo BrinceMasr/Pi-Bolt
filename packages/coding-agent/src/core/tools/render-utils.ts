@@ -1,4 +1,3 @@
-import * as os from "node:os";
 import { pathToFileURL } from "node:url";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import {
@@ -12,17 +11,13 @@ import {
 } from "@earendil-works/pi-tui";
 import type { Theme } from "../../modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../../utils/ansi.ts";
-import { resolvePath } from "../../utils/paths.ts";
+import { resolvePath, shortenHomePath } from "../../utils/paths.ts";
 import { sanitizeBinaryOutput } from "../../utils/shell.ts";
 import type { ToolRenderContext } from "../extensions/types.ts";
 
 export function shortenPath(path: unknown): string {
 	if (typeof path !== "string") return "";
-	const home = os.homedir();
-	if (path.startsWith(home)) {
-		return `~${path.slice(home.length)}`;
-	}
-	return path;
+	return shortenHomePath(path);
 }
 
 export function linkPath(styledText: string, rawPath: string, cwd: string): string {
@@ -96,16 +91,21 @@ export function normalizeDisplayText(text: string): string {
 	return text.replace(/\r/g, "");
 }
 
+function cleanToolText(block: { text?: string }): string {
+	return normalizeDisplayText(sanitizeBinaryOutput(stripAnsi(block.text || "")));
+}
+
 export function getTextOutput(
 	result: { content: Array<{ type: string; text?: string; data?: string; mimeType?: string }> } | undefined,
 	showImages: boolean,
 ): string {
 	if (!result) return "";
+	if (result.content.length === 1 && result.content[0]?.type === "text") return cleanToolText(result.content[0]);
 
 	const textBlocks = result.content.filter((c) => c.type === "text");
 	const imageBlocks = result.content.filter((c) => c.type === "image");
 
-	let output = textBlocks.map((c) => sanitizeBinaryOutput(stripAnsi(c.text || "")).replace(/\r/g, "")).join("\n");
+	let output = textBlocks.map(cleanToolText).join("\n");
 
 	const caps = getCapabilities();
 	if (imageBlocks.length > 0 && (!caps.images || !showImages)) {
@@ -172,7 +172,7 @@ export function formatToolDuration(ms: number): string {
 }
 
 /** Renderer state of {@link startToolTimer} and {@link toolTimerText}, kept in `ToolRenderContext.state`. */
-interface ToolTimerState {
+export interface ToolTimerState {
 	startedAt?: number;
 	endedAt?: number;
 	interval?: ReturnType<typeof setInterval>;
@@ -188,13 +188,25 @@ export function startToolTimer(context: ToolRenderContext<ToolTimerState>): void
 }
 
 /**
+ * Stop the row's clock for good: for a row that gets no final result (it left the transcript, or its run ended).
+ * Claim T5: otherwise its 1 s timer keeps asking for frames, and keeps the row alive, for the rest of the session.
+ */
+export function stopToolTimer(state: ToolTimerState): void {
+	if (state.startedAt !== undefined) state.endedAt ??= Date.now();
+	if (state.interval) {
+		clearInterval(state.interval);
+		state.interval = undefined;
+	}
+}
+
+/**
  * The row's timing line, from `renderResult`: `Elapsed 4.2s` while the result is partial, redrawn
  * every second, and `Took 4.2s` once it is final. Undefined when the row has no start time and no
  * recorded duration.
  */
 export function toolTimerText(context: ToolRenderContext<ToolTimerState>, isPartial: boolean): string | undefined {
 	const state = context.state;
-	if (state.startedAt !== undefined && isPartial && !state.interval) {
+	if (state.startedAt !== undefined && state.endedAt === undefined && isPartial && !state.interval) {
 		state.interval = setInterval(() => context.invalidate(), 1000);
 	}
 	if (!isPartial || context.isError) {

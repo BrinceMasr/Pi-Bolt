@@ -26,12 +26,10 @@ export const SETTINGS_DEFAULTS = {
 		},
 	},
 	hideThinkingBlock: false,
-	showCacheMissNotices: false,
 	shadedCodeBlocks: false,
 	quietStartup: false,
 	defaultProjectTrust: "ask",
 	collapseChangelog: false,
-	enableInstallTelemetry: true,
 	enableAnalytics: false,
 	enableSkillCommands: true,
 	terminal: {
@@ -56,10 +54,17 @@ export const SETTINGS_DEFAULTS = {
 	warnings: {
 		anthropicExtraUsage: true,
 	},
+	notices: {
+		cacheMisses: false,
+		cacheWarming: false,
+		compactionCosts: false,
+		reasoningDrops: false,
+	},
 	codemode: {
 		mode: "on",
-		inlineBudget: 3000,
+		inlineBudget: 0,
 	},
+	// Pi-Bolt: "idle" re-sends the session's last request while the user is away (billed), so it is opt-in.
 	cacheWarming: "streaming",
 	tuiMode: "fullscreen",
 	fullscreenExitOutput: "transcript",

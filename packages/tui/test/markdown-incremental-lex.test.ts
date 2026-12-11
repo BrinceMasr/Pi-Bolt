@@ -113,6 +113,45 @@ After the definitions: [ref][one] again.
 	htmlInline: "a <b>bold</b> <!-- comment --> b\n\n<details>\n<summary>s</summary>\n\nbody\n\n</details>\n\nafter",
 };
 
+it("grows literal fence bodies and re-lexes closures and split line endings", () => {
+	for (const marker of ["```", "~~~~"]) {
+		for (const indent of ["", "  "]) {
+			let text = "";
+			const chunks = [
+				indent + marker + "ts",
+				"\n",
+				"let x",
+				" = '😀';",
+				" // internal " + marker + " stays in code",
+				"\nconst value = `inline`;",
+				"\n\n",
+				"  x",
+				"\r",
+				"\n",
+				"last line",
+				"\n",
+				marker.slice(0, -1),
+				"x",
+				"\n",
+				marker,
+				" ",
+				"\n",
+				"after",
+			];
+			for (const chunk of chunks) {
+				text += chunk;
+				const actual = JSON.stringify(lexMarkdownForTest(text));
+				setMarkdownCachingForTest(false);
+				try {
+					assert.strictEqual(actual, JSON.stringify(lexMarkdownForTest(text)), JSON.stringify(text));
+				} finally {
+					setMarkdownCachingForTest(true);
+				}
+			}
+		}
+	}
+});
+
 function random(seed: number): () => number {
 	let state = seed >>> 0 || 1;
 	return () => {
@@ -342,6 +381,34 @@ describe("Markdown lexing of a growing source", () => {
 		}
 	});
 
+	it("reuses closed spans in a growing paragraph and lets marked resolve its unfinished suffix", () => {
+		const prefix = "A sentence with `code.value` and **two words**. ".repeat(15);
+		const texts = [
+			prefix + "The result is *pending",
+			prefix + "The result is *pending* and [docs][id]",
+			prefix + "The result is *pending* and [docs][id]\n\n[id]: /doc",
+			prefix.replace("A sentence", "An edit") + "An unmatched ` and *tail*",
+			prefix + "A tail with café, 世界, 😄, a lone \ud800, and \u0000.",
+			prefix + "A tail with café, 世界, 😄, a lone \ud800, and \u0000. " + "x".repeat(5000),
+		];
+		const streamed = texts.map((text) => lexMarkdownForTest(text));
+		const first = streamed[0]![0]!;
+		const next = streamed[1]![0]!;
+		assert.ok(first.type === "paragraph" && next.type === "paragraph");
+		assert.ok(first.tokens && next.tokens);
+		assert.equal(first.tokens[1]!.type, "codespan");
+		assert.strictEqual(first.tokens[1], next.tokens[1]);
+
+		setMarkdownCachingForTest(false);
+		try {
+			for (const [i, text] of texts.entries()) {
+				assert.deepStrictEqual(streamed[i], lexMarkdownForTest(text));
+			}
+		} finally {
+			setMarkdownCachingForTest(true);
+		}
+	});
+
 	it("the blocks before the last two are not lexed again", () => {
 		const paragraphs = Array.from({ length: 30 }, (_, i) => `Paragraph ${i} of a long answer.`);
 		let source = `<!-- reuse ${Math.random()} -->`;
@@ -371,7 +438,8 @@ describe("Markdown lexing of a growing source", () => {
 					{ head: "```ts\nconst a = 1;\n```\nA paragraph", grow: [" that", " grows", " on its first line"] },
 				];
 				for (const { head, grow } of cases) {
-					let source = `<!-- settled ${Math.random()} -->\n\n${head}`;
+					// (A first paragraph that no earlier test lexed. Not an HTML comment: those render no line, #11710.)
+					let source = `Settled ${Math.random()}\n\n${head}`;
 					let previous = lexMarkdownForTest(source);
 					const block = previous[2]!;
 					assert.ok(block.type === "list" || block.type === "code");
@@ -387,7 +455,7 @@ describe("Markdown lexing of a growing source", () => {
 						previous = tokens;
 					}
 					const grown = new Markdown(source, 1, 0, defaultMarkdownTheme).render(60);
-					// (The block's lines come first, after the comment's.)
+					// (The block's lines come first, after the first paragraph's.)
 					assert.deepStrictEqual(grown.slice(0, 4), lines.slice(0, 4));
 				}
 			} finally {

@@ -3,12 +3,13 @@
 import { readFile } from "node:fs/promises";
 import type { Static } from "typebox";
 import type { TLocalizedValidationError } from "typebox/error";
-import { Value } from "typebox/value";
 import { stripJsonComments } from "../utils/json.ts";
 import { getFileRevision, normalizePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
+import { checkModelsConfig } from "./config-checks.generated.ts";
 import { modelsConfigSchema } from "./model-config-schema.generated.ts";
 import type { buildModelsConfigSchemas } from "./model-config-schema.ts";
+import { loadTypeBoxValue } from "./typebox-lazy.ts";
 
 type ModelsConfigSchemas = ReturnType<typeof buildModelsConfigSchemas>;
 
@@ -70,25 +71,30 @@ export class ModelConfig {
 			);
 		}
 
+		content = stripBom(content);
 		let parsed: unknown;
 		try {
-			parsed = JSON.parse(stripJsonComments(stripBom(content)));
-		} catch (error) {
-			return ModelConfig.loaded(
-				path,
-				revision,
-				new ModelConfig(
-					new Map(),
-					`Failed to parse models.json: ${error instanceof Error ? error.message : error}\n\nFile: ${path}`,
-				),
-			);
+			parsed = JSON.parse(content);
+		} catch {
+			try {
+				parsed = JSON.parse(stripJsonComments(content));
+			} catch (error) {
+				return ModelConfig.loaded(
+					path,
+					revision,
+					new ModelConfig(
+						new Map(),
+						`Failed to parse models.json: ${error instanceof Error ? error.message : error}\n\nFile: ${path}`,
+					),
+				);
+			}
 		}
 
-		// (Value checks against the schema as it is: Compile() would generate a checker as source code first, on every start.)
-		const ModelsConfigSchema = modelsConfigSchema();
-		if (!Value.Check(ModelsConfigSchema, parsed)) {
+		// (TypeBox's check, generated at build time: TypeBox itself is loaded only to explain an invalid file.)
+		if (!checkModelsConfig(parsed)) {
 			const errors =
-				Value.Errors(ModelsConfigSchema, parsed)
+				loadTypeBoxValue()
+					.Value.Errors(modelsConfigSchema(), parsed)
 					.map((error) => `  - ${formatValidationPath(error)}: ${error.message}`)
 					.join("\n") || "Unknown schema error";
 			return ModelConfig.loaded(
@@ -101,7 +107,7 @@ export class ModelConfig {
 		const config = parsed as ModelsJson;
 		const providers = new Map<string, ModelsJsonProvider>();
 		for (const [providerId, provider] of Object.entries(config.providers)) {
-			providers.set(providerId, deepFreeze(structuredClone(provider)));
+			providers.set(providerId, deepFreeze(provider));
 		}
 		return ModelConfig.loaded(path, revision, new ModelConfig(providers));
 	}

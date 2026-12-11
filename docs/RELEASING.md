@@ -30,7 +30,7 @@ release key is a secret of the `release` environment, used only by `publish` run
 ## A release, step by step
 
 1. Write the release notes in `docs/releases/X.Y.Z.md`; they become the GitHub release's text.
-2. `scripts/bump-version.sh` (the last number goes up by one, 0.7.0 to 0.7.1; `--version X.Y.Z` sets another), commit, and push
+2. `scripts/bump-version.sh` (the last number goes up by one, from 0 to 9, then the middle one: 1.0.8 to 1.0.9, 1.0.9 to 1.1.0; `--version X.Y.Z` sets another), commit, and push
    to `pi-bolt` (or merge a pull request).
 3. When `ci` passes, `tag` tags the commit `bolt-vX.Y.Z` and runs `release`, which builds and tests for about an hour and leaves
    a draft; `publish` then signs it and publishes it. `tag` leaves a version without its release notes untagged.
@@ -107,7 +107,13 @@ each as it is, and that `extensions.txt` pins at least one extension and has no 
 gives it, for that release's version (releases before 0.8.0 did not sign it, so their runtimes are not reused). Runtimes
 uploaded to the draft are hashed by `release`'s first job and checked again by each build job before it uses one.
 
-When it changed, the four runtimes are built before tagging, by the `runtime` workflow, from `pi-bolt` once the change is
+The musl runtime (`pi-bolt-runtime-linux-x64-musl.tar.gz`) has a stamp of its own, `scripts/runtime-stamp.sh musl`, kept in
+its archive: the engine's stamp with `scripts/build-runtime-musl.sh`. `release` takes it from the draft when one is attached
+there, else from the previous release while its archive has the same stamp, and stops otherwise. A change to the musl build
+alone then needs only that runtime: `gh workflow run runtime.yml -R opensec-git/Pi-Bolt -f tag=bolt-vX.Y.Z -f
+platforms=linux-x64-musl`. The first release with musl builds needs it too.
+
+When it changed, the five runtimes are built before tagging, by the `runtime` workflow, from `pi-bolt` once the change is
 merged:
 
 ```bash
@@ -296,12 +302,13 @@ By hand:
 1. Merge the tag into `pi-bolt` (`git fetch https://github.com/earendil-works/pi.git tag vX.Y.Z && git merge vX.Y.Z`). Where
    Pi-Bolt changed the same code, keep both: Pi-Bolt's changes are its commits on top of the previous Pi tag
    (`git log vX.Y.Z..pi-bolt -- packages/`).
-2. `scripts/bump-version.sh --pi X.Y.Z` (the last number goes up by one, as for any release), `scripts/prepare-pi.sh --refresh-models`
+2. `scripts/bump-version.sh --pi X.Y.Z` (the version goes up as for any release), `scripts/prepare-pi.sh --refresh-models`
    (the model catalog of the new Pi, `packages/ai/src/providers/data`), then `scripts/train-profile.sh` **on Linux**, and commit
    `profiles/pi-X.Y.Z` and the catalog. A profile recorded on Linux serves every platform (recorded on macOS first with
    `--out DIR` and merged in on Linux with `--with DIR`, it also places what only macOS runs). On Windows, `scripts\train-heap.ps1`
    then adds the prebuilt heap's order to it (`heap-functions.txt`, and the strings' order in `bytecode.order`): commit that too.
-   The `heap-profile` workflow runs it on the Windows runner with the latest release's runtime
+   The `heap-profile` workflow runs it on the Windows runner with the latest release's runtime (when the engine changed, with
+   the Windows runtime the `runtime` workflow attached to the version's draft)
    (`gh workflow run heap-profile.yml -R opensec-git/Pi-Bolt --ref <branch>`), uploads the profile as an artifact and pushes it to
    the branch `heap-profile/pi-X.Y.Z`; open a pull request from that branch by hand.
 3. Push; `ci` builds and tests it, and it is released as above.
@@ -336,12 +343,12 @@ to exclude Pi-Bolt from Defender.
 `SHA256SUMS` in every release is signed with an Ed25519 key, twice: `SHA256SUMS.sig` (raw Ed25519) and, for releases after
 0.9.9, `SHA256SUMS.sshsig` (the same key in OpenSSH's signature format, namespace `pi-bolt-release`, made by
 `scripts/lib/sshsig.mjs`). The installer carries the public key and refuses a download whose signature is missing or does not
-verify. It checks it with OpenSSL 3 (on `PATH` or Homebrew's), or else with `ssh-keygen -Y verify` against `SHA256SUMS.sshsig`
-(OpenSSH 8.1 or later, which every current Mac has), or else with the Pi-Bolt already installed (which must print the SHA-256 of
-the checksums it verified; an exit status alone does not count). Where none of them can check it, and for a release from before
-0.6.0, which has no signature, nothing is installed unless `PIBOLT_UNVERIFIED` is the SHA-256 of that release's `SHA256SUMS`
-(the installer shows it): the value matches one download only, so one left in a profile lets nothing else in, and the npm
-package's first run and `pi-bolt update` never pass it on. `install.ps1` and the npm package's install script take
+verify. It checks it with OpenSSL 3 (`openssl` or `openssl3` on `PATH`, or Homebrew's), or else with `ssh-keygen -Y verify`
+against `SHA256SUMS.sshsig` (OpenSSH 8.1 or later, which every current Mac has), or else with the Pi-Bolt already installed
+(which must print the SHA-256 of the checksums it verified; an exit status alone does not count). Where none of them can check
+it, and for a release from before 0.6.0, which has no signature, nothing is installed unless `PIBOLT_UNVERIFIED` is the SHA-256
+of that release's `SHA256SUMS` (the installer shows it): the value matches one download only, so one left in a profile lets
+nothing else in, and the npm package's first run and `pi-bolt update` never pass it on. `install.ps1` and the npm package's install script take
 `PIBOLT_ALLOW_UNSIGNED` (a build of one's own) the same way.
 `install.ps1`, `scripts/fetch-runtime.sh` and the `publish` workflow require the signature too.
 

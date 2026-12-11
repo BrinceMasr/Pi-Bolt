@@ -17,7 +17,7 @@ import { verify } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { arch, cpus, homedir, release, totalmem } from "node:os";
-import { basename, delimiter, dirname, extname, isAbsolute, join, relative } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative } from "node:path";
 import { CONFIG_DIR_NAME, VERSION } from "../config.ts";
 import { createEventBus } from "../core/event-bus.ts";
 import { compiledExtensionList, compiledStateLines, extensionFingerprint } from "../core/extensions/compiled.ts";
@@ -32,13 +32,17 @@ import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../core/tr
 import { isHerdrPiIntegration } from "../extensions/herdr/integration-file.ts";
 import { herdrFromEnvironment } from "../extensions/herdr/transport.ts";
 import {
+	type PiBoltPathEntry as PathEntry,
 	PIBOLT,
 	PIBOLT_RELEASE_KEY,
 	PIBOLT_RELEASES_URL,
 	type PiBoltPackageManagerId,
+	piBoltCommandFolder,
 	piBoltInstallDir,
+	piBoltInstalledByInstaller,
 	piBoltInstallMethod,
 	piBoltJitSwitchCommand,
+	piBoltOnPath,
 	piBoltPackageManager,
 	piBoltUpdateCommand,
 } from "../pi-bolt.ts";
@@ -126,18 +130,8 @@ function selfInfo(): SelfInfo {
 	let method: SelfInfo["method"];
 	if (installMethod !== "installer") method = installMethod;
 	else if (installDir === undefined) method = "not installed";
-	else method = installedByInstaller(installDir, folder) ? "installer" : "manual";
+	else method = piBoltInstalledByInstaller(installDir, folder) ? "installer" : "manual";
 	return { executable, command: launcher ?? executable, folder, method, installDir };
-}
-
-/**
- * Whether the installer put this installation where it is: its own folder (~/.pi-bolt, or PIBOLT_INSTALL), or a `pi-bolt`
- * on PATH that leads to it. Anything else is an archive unpacked by hand.
- */
-function installedByInstaller(installDir: string, folder: string): boolean {
-	const defaults = [join(homedir(), ".pi-bolt"), process.env.PIBOLT_INSTALL].filter((dir): dir is string => !!dir);
-	if (defaults.some((dir) => realpathOr(dir) === realpathOr(installDir))) return true;
-	return piBoltOnPath().some((entry) => dirname(entry.real) === folder);
 }
 
 function realpathOr(path: string): string {
@@ -172,9 +166,12 @@ function buildSection(self: SelfInfo, report: DoctorReport): DoctorSection {
 	rows.push(["Pi-Bolt", build ? `${build.version} (Pi ${VERSION})` : `not a Pi-Bolt build (Pi ${VERSION})`]);
 	rows.push(["build", `${process.platform}-${build?.variant ?? arch()}, JIT ${build?.jit ? "on" : "off"}`]);
 	const revision = (globalThis as { Bun?: { revision?: string } }).Bun?.revision;
+	// Pi-Bolt's engine is Bun 1.4.3 with 1.4.4's TLS fix (oven-sh/bun#46300: blocked keys, NSS 3.131.1 roots) in its patch
+	// series, so a check of the version number alone reads it as unpatched (#228).
+	const backports = build && process.versions.bun === "1.4.3" ? " with oven-sh/bun#46300 (TLS)" : "";
 	rows.push([
 		"engine",
-		`Bun ${process.versions.bun ?? "-"}${revision ? ` (${revision.slice(0, 12)})` : ""}, runtime stamp ${build?.runtimeStamp ?? "not recorded"}`,
+		`Bun ${process.versions.bun ?? "-"}${revision ? ` (${revision.slice(0, 12)})` : ""}${backports}, runtime stamp ${build?.runtimeStamp ?? "not recorded"}`,
 	]);
 	// `BUN_STATIC_HEAP_VERBOSE=1 pi-bolt --version` (docs/TROUBLESHOOTING.md): the executable says whether its compiled code
 	// is used.
@@ -197,44 +194,6 @@ function buildSection(self: SelfInfo, report: DoctorReport): DoctorSection {
 
 // --- Installation ---------------------------------------------------------------------------------------------------
 
-interface PathEntry {
-	path: string;
-	real: string;
-}
-
-/** Every `pi-bolt` on PATH, in PATH's order, with where each leads. */
-function piBoltOnPath(env: NodeJS.ProcessEnv = process.env): PathEntry[] {
-	const names = process.platform === "win32" ? ["pi-bolt.exe", "pi-bolt.cmd", "pi-bolt.ps1", "pi-bolt"] : ["pi-bolt"];
-	const seen = new Set<string>();
-	const entries: PathEntry[] = [];
-	for (const dir of (env.PATH ?? env.Path ?? "").split(delimiter)) {
-		if (!dir) continue;
-		for (const name of names) {
-			const path = join(dir, name);
-			try {
-				if (!statSync(path).isFile()) continue;
-			} catch {
-				continue;
-			}
-			const real = npmShimTarget(path) ?? realpathOr(path);
-			if (seen.has(real)) continue;
-			seen.add(real);
-			entries.push({ path, real });
-		}
-	}
-	return entries;
-}
-
-/**
- * What a shim npm made on Windows starts: pi-bolt.cmd, pi-bolt.ps1 and pi-bolt (for Git Bash) in npm's global folder are
- * scripts that run node_modules\pi-bolt\bin\pi-bolt.exe beside them, which no link leads to.
- */
-function npmShimTarget(path: string): string | undefined {
-	if (process.platform !== "win32" || /\.exe$/i.test(path)) return undefined;
-	const target = join(dirname(path), "node_modules", "pi-bolt", "bin", "pi-bolt.exe");
-	return existsSync(target) ? realpathOr(target) : undefined;
-}
-
 /** The npm package's launcher (npm/bin/pi-bolt): it starts the executable of its version from ~/.pi-bolt/npm. */
 function isNpmLauncher(real: string): boolean {
 	return /[\\/]node_modules[\\/]pi-bolt[\\/]bin[\\/]pi-bolt(\.exe)?$/i.test(real);
@@ -255,7 +214,7 @@ export function analyzePiBoltOnPath(
 	method: SelfInfo["method"],
 ): PathAnalysis {
 	const isThis = (entry: PathEntry) =>
-		dirname(entry.real) === folder || (method === "npm" && isNpmLauncher(entry.real));
+		piBoltCommandFolder(entry.real) === folder || (method === "npm" && isNpmLauncher(entry.real));
 	const [first, ...others] = entries;
 	return { first, firstIsThis: first !== undefined && isThis(first), others };
 }

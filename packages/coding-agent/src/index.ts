@@ -111,6 +111,8 @@ export type {
 	ExtensionToolContext,
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
+	ExtensionUIHost,
+	ExtensionViewUI,
 	ExtensionVirtualModel,
 	ExtensionWidgetOptions,
 	FindToolCallEvent,
@@ -119,11 +121,15 @@ export type {
 	InputEvent,
 	InputEventResult,
 	InputSource,
+	KeybindingHints,
 	KeybindingsManager,
 	LoadExtensionsResult,
 	LsToolCallEvent,
+	MarkdownMessageType,
 	MarkdownTransformContext,
 	MarkdownTransformer,
+	MarkdownTransformerOptions,
+	MarkdownTransformerRegistration,
 	McpServersChangeEvent,
 	MessageEndEvent,
 	MessageEndEventResult,
@@ -145,6 +151,7 @@ export type {
 	ProviderStreamEvent,
 	ReadToolCallEvent,
 	RegisteredCommand,
+	RegisteredPage,
 	RegisteredTool,
 	ResolvedCommand,
 	ResourcesDiscoverEvent,
@@ -193,6 +200,7 @@ export type {
 	UIPromptEndEvent,
 	UIPromptKind,
 	UIPromptStartEvent,
+	UsageRecord,
 	UserBashEvent,
 	UserBashEventResult,
 	WidgetPlacement,
@@ -220,6 +228,30 @@ export {
 export type { ReadonlyFooterDataProvider } from "./core/footer-data-provider.ts";
 export type { RegisteredMcpServer } from "./core/mcp-servers.ts";
 export { convertToLlm } from "./core/messages.ts";
+export { viewToLines } from "./core/mobile-ui/text.ts";
+// The mobile UI kit (docs/mobile-ui.md)
+export type {
+	MobilePageDefinition,
+	MobileTileDefinition,
+	MobileView,
+	MobileViewButton,
+	MobileViewChart,
+	MobileViewField,
+	MobileViewIcon,
+	MobileViewLocation,
+	MobileViewNode,
+	MobileViewOp,
+	MobileViewOptions,
+	MobileViewResult,
+	MobileViewSlot,
+	MobileViewTable,
+	MobileViewTone,
+	MobileViewValue,
+	ShowViewOptions,
+	ViewEvent,
+	ViewEventKind,
+} from "./core/mobile-ui/types.ts";
+export { validateTile, validateView } from "./core/mobile-ui/validate.ts";
 export { ModelRegistry } from "./core/model-registry.ts";
 export {
 	type ModelScopeDiagnostic,
@@ -496,4 +528,4 @@ export { convertToPng } from "./utils/image-convert.ts";
 export { formatDimensionNote, type ResizedImage, resizeImage } from "./utils/image-resize.ts";
 export { detectSupportedImageMimeTypeFromFile } from "./utils/mime.ts";
 // Shell utilities
-export { getPowerShellConfig, getShellConfig } from "./utils/shell.ts";
+export { getPowerShellConfig, getShellConfig, SHELL_COMMAND_ENV_VAR, type ShellConfig } from "./utils/shell.ts";

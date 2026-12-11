@@ -12,7 +12,7 @@ import type { ToolDefinition } from "../../core/extensions/types.ts";
 import { getTextOutput, replaceTabs, startToolTimer, str, toolTimerText } from "../../core/tools/render-utils.ts";
 import { keyHint } from "../../modes/interactive/components/keybinding-hints.ts";
 import { VisualLinePreview } from "../../modes/interactive/components/visual-truncate.ts";
-import { highlightCode, type Theme } from "../../modes/interactive/theme/theme.ts";
+import { CodeHighlighter, type Theme } from "../../modes/interactive/theme/theme.ts";
 import type { CodemodeNestedCall, CodemodeToolDetails } from "./tool.ts";
 
 const CODE_PREVIEW_LINES = 10;
@@ -20,6 +20,12 @@ const CALL_PREVIEW_COUNT = 8;
 const OUTPUT_PREVIEW_LINES = 5;
 const COLLAPSED_ARGS_CHARS = 80;
 const SCRIPT_HEADER = /^Script (completed|failed)\nWall time [\d.]+ seconds\nOutput:\n$/;
+
+/** Renderer state of a codemode row. */
+interface CodemodeRenderState {
+	// Progress, timer ticks and expanding redraw the call, so the row keeps the script's highlighting.
+	scriptHighlighter?: CodeHighlighter;
+}
 
 function expandHint(theme: Theme, hidden: number, noun: string): string {
 	return `${theme.fg("muted", `... (${hidden} more ${noun},`)} ${keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`;
@@ -84,7 +90,11 @@ export const codemodeRenderers: Pick<
 		}
 		component.addChild(new Text(title, 0, 0));
 		if (code) {
-			const highlighted = highlightCode(replaceTabs(code.replace(/\r/g, "").trimEnd()), "javascript").join("\n");
+			const state = context.state as CodemodeRenderState;
+			state.scriptHighlighter ??= new CodeHighlighter();
+			const highlighted = state.scriptHighlighter
+				.highlight(replaceTabs(code.replace(/\r/g, "").trimEnd()), "javascript")
+				.join("\n");
 			component.addChild(
 				context.expanded
 					? new Text(highlighted, 0, 0)
@@ -103,6 +113,8 @@ export const codemodeRenderers: Pick<
 		const component = (context.lastComponent as Container | undefined) ?? new Container();
 		component.clear();
 		const calls = result.details?.calls ?? [];
+		const omittedCalls = result.details?.omittedCalls ?? 0;
+		const omittedCost = result.details?.omittedCost ?? 0;
 		if (calls.length > 0) {
 			const shown = options.expanded ? calls : calls.slice(-CALL_PREVIEW_COUNT);
 			const lines = shown.map((call) => formatCall(call, theme, options.expanded));
@@ -111,10 +123,12 @@ export const codemodeRenderers: Pick<
 					`${theme.fg("muted", `... (${calls.length - shown.length} earlier calls,`)} ${keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`,
 				);
 			}
-			// Collapsed rows hide earlier calls, so the total covers every call.
+			// Calls past the list's limit are only counted, so expanding does not show them.
+			if (omittedCalls > 0) lines.push(theme.fg("muted", `... (${omittedCalls} later calls not listed)`));
+			// Collapsed rows hide earlier calls and the list omits later ones, so the total covers every call.
 			const priced = calls.filter((call) => call.cost);
-			if (priced.length > 1) {
-				const total = priced.reduce((sum, call) => sum + (call.cost ?? 0), 0);
+			if (priced.length > 1 || omittedCost > 0) {
+				const total = priced.reduce((sum, call) => sum + (call.cost ?? 0), omittedCost);
 				lines.push(theme.fg("muted", `Model calls: ${formatCost(total)}`));
 			}
 			component.addChild(new Spacer(1));

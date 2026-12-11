@@ -57,6 +57,8 @@ const singleCodePointEmojiRegex = /^(?![\u{1F1E6}-\u{1F1FF}])\p{Emoji_Presentati
 
 // Cache for non-ASCII strings
 const WIDTH_CACHE_SIZE = 512;
+const WIDTH_CACHE_CODE_UNITS = 1024 * 1024;
+let widthCacheUnits = 0;
 const widthCache = new Map<string, number>();
 
 export const cjkBreakRegex =
@@ -71,13 +73,14 @@ export const autocompleteSeparatorRegex = new RegExp(`(?:\\s|${cjkPunctuationReg
 export const autocompleteBoundaryRegex = new RegExp(`(?:^|${autocompleteSeparatorRegex.source})`, "u");
 
 function isPrintableAscii(str: string): boolean {
-	for (let i = 0; i < str.length; i++) {
-		const code = str.charCodeAt(i);
-		if (code < 0x20 || code > 0x7e) {
-			return false;
-		}
-	}
-	return true;
+	return !/[^\x20-\x7e]/.test(str);
+}
+
+/** End of the visible run at start. An incomplete escape stays in the run as text. */
+function textRunEnd(text: string, start: number): number {
+	let end = text.indexOf("\x1b", start + 1);
+	while (end !== -1 && !ansiCodeLength(text, end)) end = text.indexOf("\x1b", end + 1);
+	return end < 0 ? text.length : end;
 }
 
 function truncateFragmentToWidth(text: string, maxWidth: number): { text: string; width: number } {
@@ -95,13 +98,24 @@ function truncateFragmentToWidth(text: string, maxWidth: number): { text: string
 	if (!hasAnsi && !hasTabs) {
 		let result = "";
 		let width = 0;
-		for (const { segment } of getGraphemeSegmenter().segment(text)) {
-			const w = graphemeWidth(segment);
-			if (width + w > maxWidth) {
-				break;
+		if (isStandaloneRun(text)) {
+			for (const segment of text) {
+				const w = graphemeWidth(segment);
+				if (width + w > maxWidth) {
+					break;
+				}
+				result += segment;
+				width += w;
 			}
-			result += segment;
-			width += w;
+		} else {
+			for (const { segment } of getGraphemeSegmenter().segment(text)) {
+				const w = graphemeWidth(segment);
+				if (width + w > maxWidth) {
+					break;
+				}
+				result += segment;
+				width += w;
+			}
 		}
 		return { text: result, width };
 	}
@@ -142,17 +156,33 @@ function truncateFragmentToWidth(text: string, maxWidth: number): { text: string
 			end++;
 		}
 
-		for (const { segment } of getGraphemeSegmenter().segment(text.slice(i, end))) {
-			const w = graphemeWidth(segment);
-			if (width + w > maxWidth) {
-				return { text: result, width };
+		const run = text.slice(i, end);
+		if (isStandaloneRun(run)) {
+			for (const segment of run) {
+				const w = graphemeWidth(segment);
+				if (width + w > maxWidth) {
+					return { text: result, width };
+				}
+				if (pendingAnsi) {
+					result += pendingAnsi;
+					pendingAnsi = "";
+				}
+				result += segment;
+				width += w;
 			}
-			if (pendingAnsi) {
-				result += pendingAnsi;
-				pendingAnsi = "";
+		} else {
+			for (const { segment } of getGraphemeSegmenter().segment(run)) {
+				const w = graphemeWidth(segment);
+				if (width + w > maxWidth) {
+					return { text: result, width };
+				}
+				if (pendingAnsi) {
+					result += pendingAnsi;
+					pendingAnsi = "";
+				}
+				result += segment;
+				width += w;
 			}
-			result += segment;
-			width += w;
 		}
 		i = end;
 	}
@@ -189,17 +219,159 @@ export function isRgiEmoji(segment: string): boolean {
 }
 
 /**
+ * Whether a UTF-16 unit always forms a grapheme cluster on its own: printable ASCII, Latin,
+ * punctuation, arrows, box drawing, symbols, kana, CJK ideographs and fullwidth forms. These ranges
+ * hold no combining marks, joiners, variation selectors, Hangul jamo or surrogates, so no Unicode
+ * grapheme rule can join two of them.
+ */
+function isStandaloneGraphemeUnit(code: number): boolean {
+	if (code >= 0x20 && code <= 0x7e) return true;
+	if (code >= 0xa0 && code <= 0x2ff) return code !== 0xad;
+	if (code >= 0x2010 && code <= 0x2bff) {
+		// Line and bidi controls, invisible operators and combining marks for symbols.
+		return (
+			!(code >= 0x2028 && code <= 0x202e) &&
+			!(code >= 0x2060 && code <= 0x206f) &&
+			!(code >= 0x20d0 && code <= 0x20ff)
+		);
+	}
+	return (
+		(code >= 0x3040 && code <= 0x3096) ||
+		(code >= 0x30a0 && code <= 0x30ff) ||
+		(code >= 0x4e00 && code <= 0x9fff) ||
+		(code >= 0xff01 && code <= 0xff60)
+	);
+}
+
+function isStandaloneGraphemeRun(text: string): boolean {
+	for (let i = 0; i < text.length; i++) {
+		if (!isStandaloneGraphemeUnit(text.charCodeAt(i))) return false;
+	}
+	return true;
+}
+
+/**
+ * Whether a code point outside the BMP forms a grapheme cluster on its own between standalone units: pictographs and
+ * emoji, without the emoji modifiers (which extend the emoji before them) and the regional indicators (which pair).
+ * Only a joiner, a variation selector or a modifier can join such an emoji to its neighbours, and none of those is
+ * standalone. test/standalone-graphemes.test.ts checks every code point against Intl.Segmenter.
+ */
+function isStandalonePictograph(codePoint: number): boolean {
+	return (
+		(codePoint >= 0x1f300 && codePoint <= 0x1f3fa) ||
+		(codePoint >= 0x1f400 && codePoint <= 0x1f64f) ||
+		(codePoint >= 0x1f680 && codePoint <= 0x1f6ff) ||
+		(codePoint >= 0x1f900 && codePoint <= 0x1f9ff) ||
+		(codePoint >= 0x1fa70 && codePoint <= 0x1faff)
+	);
+}
+
+/** Code units of the standalone character at `index`: 1 (a standalone unit), 2 (a standalone pictograph) or 0. */
+function standaloneLength(text: string, index: number): number {
+	const code = text.charCodeAt(index);
+	if (isStandaloneGraphemeUnit(code)) return 1;
+	// High surrogates of U+1F000..U+1FBFF.
+	if (code >= 0xd83c && code <= 0xd83e && isStandalonePictograph(text.codePointAt(index)!)) return 2;
+	return 0;
+}
+
+/** Whether the text before `index` is empty or ends with a standalone character. */
+function standaloneBefore(text: string, index: number): boolean {
+	if (index === 0) return true;
+	const code = text.charCodeAt(index - 1);
+	if (isStandaloneGraphemeUnit(code)) return true;
+	return code >= 0xdc00 && code <= 0xdfff && index >= 2 && standaloneLength(text, index - 2) === 2;
+}
+
+/**
+ * Segment a run that contains complex units. A standalone character whose neighbours are standalone too is its own
+ * cluster, since no grapheme rule joins two standalone characters. Only the stretches between such characters go
+ * through Intl.Segmenter; cutting there is safe because both cut edges are boundaries. A reply with an emoji in it then
+ * never needs Intl.Segmenter, whose first use loads ICU's data.
+ */
+function* segmentGraphemes(text: string): Generator<string> {
+	let complexStart = -1;
+	let i = 0;
+	while (i < text.length) {
+		const length = standaloneLength(text, i);
+		if (
+			length > 0 &&
+			standaloneBefore(text, i) &&
+			(i + length === text.length || standaloneLength(text, i + length) > 0)
+		) {
+			if (complexStart >= 0) {
+				for (const { segment } of getGraphemeSegmenter().segment(text.slice(complexStart, i))) yield segment;
+				complexStart = -1;
+			}
+			yield length === 1 ? text[i]! : text.slice(i, i + 2);
+			i += length;
+		} else {
+			if (complexStart < 0) complexStart = i;
+			i++;
+		}
+	}
+	if (complexStart >= 0) {
+		for (const { segment } of getGraphemeSegmenter().segment(text.slice(complexStart))) yield segment;
+	}
+}
+
+/**
+ * Grapheme clusters of a text run without ANSI codes. Standalone units are split per character:
+ * Intl.Segmenter costs about 15x more than the slicing it serves, which made one non-ASCII
+ * character slow down every row of a fullscreen frame.
+ */
+function graphemesOf(text: string): Iterable<string> {
+	return isStandaloneGraphemeRun(text) ? text : segmentGraphemes(text);
+}
+
+/**
+ * Whether every code point of `text` is a grapheme cluster of its own: it holds standalone characters only. Measuring,
+ * truncating and wrapping split such a run per code point without Intl.Segmenter (whose first use loads ICU's data) and give
+ * any other run to Intl.Segmenter whole, as one call: cutting it around its standalone stretches, as graphemesOf does for
+ * slicing, costs more than that one call for text that needs the segmenter anyway (Cyrillic, Arabic, Indic). Each loops over
+ * the run or over the segmenter's segments, never over a mix of both in one loop, which made the loops slower.
+ */
+function isStandaloneRun(text: string): boolean {
+	for (let i = 0; i < text.length; i++) {
+		const length = standaloneLength(text, i);
+		if (length === 0) return false;
+		i += length - 1;
+	}
+	return true;
+}
+
+/** The code points of `text` when it is a standalone run (isStandaloneRun), else undefined. Exported for its test. */
+export function standaloneClustersForTest(text: string): string[] | undefined {
+	return isStandaloneRun(text) ? [...text] : undefined;
+}
+
+/** graphemesOf as an array. Exported for its test. */
+export function graphemesOfForTest(text: string): string[] {
+	return [...graphemesOf(text)];
+}
+
+// Widths of single non-ASCII BMP characters; bounded by the 64K code units.
+const singleUnitWidths = new Map<number, number>();
+
+/**
  * Calculate the terminal width of a single grapheme cluster.
  * Based on code from the string-width library, but includes a possible-emoji
  * check to avoid running the RGI_Emoji regex unnecessarily.
  */
 function graphemeWidth(segment: string): number {
-	if (segment.length === 1) {
-		const code = segment.charCodeAt(0);
-		if (code >= 0x20 && code <= 0x7e) return 1;
-		if (code === 0x09) return 3;
+	if (segment.length !== 1) return clusterWidth(segment);
+	const code = segment.charCodeAt(0);
+	if (code >= 0x20 && code <= 0x7e) return 1;
+	if (code === 0x09) return 3;
+	let width = singleUnitWidths.get(code);
+	if (width === undefined) {
+		width = clusterWidth(segment);
+		singleUnitWidths.set(code, width);
 	}
+	return width;
+}
 
+function clusterWidth(segment: string): number {
 	// Some marks occupy cells even without a base character.
 	if (terminalSpacingMarkRegex.test(segment)) {
 		return [...segment].length;
@@ -230,6 +402,7 @@ function graphemeWidth(segment: string): number {
 	}
 
 	let width = eastAsianWidth(cp);
+	if (base.length === (cp > 0xffff ? 2 : 1)) return width;
 
 	// Intl.Segmenter can group multiple terminal-spacing code points into one
 	// grapheme. Count trailing visible code points that terminals may allocate
@@ -258,6 +431,20 @@ function graphemeWidth(segment: string): number {
 	return width;
 }
 
+/** The width of a standalone run (isStandaloneRun): its code points are its clusters. */
+function standaloneRunWidth(text: string): number {
+	let width = 0;
+	for (const segment of text) width += graphemeWidth(segment);
+	return width;
+}
+
+/** The width of a run of any text, cluster by cluster as Intl.Segmenter splits it. */
+function segmentedWidth(text: string): number {
+	let width = 0;
+	for (const { segment } of getGraphemeSegmenter().segment(text)) width += graphemeWidth(segment);
+	return width;
+}
+
 /**
  * Calculate the visible width of a string in terminal columns.
  */
@@ -273,71 +460,49 @@ export function visibleWidth(str: string): number {
 		return asciiWidth;
 	}
 
-	// Check cache
-	const cached = widthCache.get(str);
+	// The cache outlives a session. Budget its total string lengths so repeated
+	// long Unicode rows can hit the cache without pinning hundreds of large pastes.
+	const cacheable = str.length <= WIDTH_CACHE_CODE_UNITS;
+	const cached = cacheable ? widthCache.get(str) : undefined;
 	if (cached !== undefined) {
 		return cached;
 	}
 
-	// Normalize: tabs to 3 spaces, strip ANSI escape codes
-	let clean = str;
-	if (str.includes("\t")) {
-		clean = clean.replace(/\t/g, "   ");
-	}
-	let escapeIndex = clean.indexOf("\x1b");
-	if (escapeIndex !== -1) {
-		// Strip supported ANSI/OSC/APC escape sequences in one pass.
-		// This covers CSI styling/cursor codes, OSC hyperlinks and prompt markers,
-		// and APC sequences like CURSOR_MARKER.
-		let stripped = "";
-		let copyFrom = 0;
-		while (escapeIndex !== -1) {
-			const length = ansiCodeLength(clean, escapeIndex);
-			if (length > 0) {
-				stripped += clean.slice(copyFrom, escapeIndex);
-				escapeIndex += length;
-				copyFrom = escapeIndex;
-			} else {
-				escapeIndex++;
-			}
-			escapeIndex = clean.indexOf("\x1b", escapeIndex);
-		}
-		clean = stripped + clean.slice(copyFrom);
-	}
+	const clean = stripTerminalSequences(str.includes("\t") ? str.replaceAll("\t", "   ") : str);
 
 	// Calculate width
-	let width = 0;
-	for (const { segment } of getGraphemeSegmenter().segment(clean)) {
-		width += graphemeWidth(segment);
-	}
+	const width = isStandaloneRun(clean) ? standaloneRunWidth(clean) : segmentedWidth(clean);
 
 	// Cache result
-	if (widthCache.size >= WIDTH_CACHE_SIZE) {
-		const firstKey = widthCache.keys().next().value;
-		if (firstKey !== undefined) {
-			widthCache.delete(firstKey);
-		}
+	if (!cacheable) return width;
+	while (widthCache.size >= WIDTH_CACHE_SIZE || widthCacheUnits + str.length > WIDTH_CACHE_CODE_UNITS) {
+		const oldest = widthCache.keys().next().value!;
+		widthCache.delete(oldest);
+		widthCacheUnits -= oldest.length;
 	}
 	widthCache.set(str, width);
+	widthCacheUnits += str.length;
 
 	return width;
 }
 
 /** Remove ANSI, OSC, and APC control sequences while preserving visible text. */
 export function stripTerminalSequences(str: string): string {
-	if (!str.includes("\x1b")) return str;
+	let copied = 0;
 	let result = "";
-	let i = 0;
-	while (i < str.length) {
-		const ansi = extractAnsiCode(str, i);
-		if (ansi) {
-			i += ansi.length;
-			continue;
+	let esc = str.indexOf("\x1b");
+	while (esc !== -1) {
+		const length = ansiCodeLength(str, esc);
+		if (length > 0) {
+			result += str.slice(copied, esc);
+			copied = esc + length;
+			esc = copied;
+		} else {
+			esc++;
 		}
-		result += str[i];
-		i++;
+		esc = str.indexOf("\x1b", esc);
 	}
-	return result;
+	return copied === 0 ? str : result + str.slice(copied);
 }
 
 /**
@@ -498,6 +663,83 @@ export function isWebLink(url: string): boolean {
 	return /^(?:https?|mailto):/i.test(url);
 }
 
+/** Longest URL drawn as a hyperlink: VTE ignores longer ones (2083 bytes). */
+const MAX_HYPERLINK_URL_LENGTH = 2048;
+
+/**
+ * What a link to `url` may be a hyperlink (OSC 8) to, when `url` is a `file:` URL of an absolute path on this computer
+ * (`file:///…`, `file://localhost/…`): the URL as parsed, with spaces and other characters percent-encoded. Such a link is
+ * drawn with its URL printed after its text, as Pi draws the paths tools read and write, so the hyperlink opens what a
+ * click on the printed URL opens. Undefined for anything else: a file on another computer (`file://server/share`, or
+ * `file:////server/share`, a share Windows would sign in to), a URL without `//` (`file:C:/x`), one with an encoded
+ * separator (`%2f`, `%5c`) or control character, one with control or format characters (which can make the printed URL
+ * read as another), or one too long for terminals to keep.
+ */
+export function localFileLinkTarget(url: string): string | undefined {
+	if (!/^file:\/\/(?:localhost)?\//i.test(url) || /[\p{Cc}\p{Cf}]/u.test(url) || !URL.canParse(url)) return undefined;
+	const parsed = new URL(url);
+	if (
+		parsed.protocol !== "file:" ||
+		parsed.hostname !== "" ||
+		parsed.pathname.startsWith("//") ||
+		/%(?:2f|5c|[01][0-9a-f]|7f|c2%[89][0-9a-f])/i.test(parsed.href) ||
+		parsed.href.length > MAX_HYPERLINK_URL_LENGTH
+	) {
+		return undefined;
+	}
+	return parsed.href;
+}
+
+function extractAnsiCodes(str: string): string {
+	let result = "";
+	let i = str.indexOf("\x1b");
+	while (i !== -1) {
+		const length = ansiCodeLength(str, i);
+		if (length > 0) {
+			result += str.substring(i, i + length);
+			i += length;
+		} else {
+			i++;
+		}
+		i = str.indexOf("\x1b", i);
+	}
+	return result;
+}
+
+// Same character set as String.prototype.trim()
+const WHITESPACE_REGEX = /\s/;
+
+/**
+ * Whether a token's visible text is only whitespace. Codes closing a styled word attach to the following space,
+ * e.g. "\x1b[22m ", so they are skipped. Stops at the first visible non-whitespace text without allocating a
+ * stripped copy, because styled words reach this check on every wrap.
+ */
+function isWhitespaceToken(token: string): boolean {
+	let i = 0;
+	while (i < token.length) {
+		const code = token.charCodeAt(i);
+		if (code === 0x1b) {
+			const length = ansiCodeLength(token, i);
+			if (length === 0) return false; // A lone ESC is visible text
+			i += length;
+		} else if (code === 0x20 || (code >= 0x09 && code <= 0x0d)) {
+			i++;
+		} else if (code < 0x80 || !WHITESPACE_REGEX.test(token[i]!)) {
+			return false;
+		} else {
+			i++;
+		}
+	}
+	return true;
+}
+
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]+/g;
+
+/** Replace each run of C0 and C1 control characters (ESC, BEL, newlines, ...) with one space. */
+export function replaceControlCharacters(str: string): string {
+	return str.replace(CONTROL_CHARACTERS, " ");
+}
+
 interface GraphemeCellRange {
 	start: number;
 	end: number;
@@ -513,9 +755,18 @@ export function getGraphemeCellRange(line: string, column: number): GraphemeCell
 			i += ansi.length;
 			continue;
 		}
-		let textEnd = i;
-		while (textEnd < line.length && !extractAnsiCode(line, textEnd)) textEnd++;
-		for (const { segment } of getGraphemeSegmenter().segment(line.slice(i, textEnd))) {
+		const textEnd = textRunEnd(line, i);
+		const run = line.slice(i, textEnd);
+		if (isPrintableAscii(run)) {
+			if (column >= currentCol && column < currentCol + run.length) {
+				const start = currentCol + Math.floor(column - currentCol);
+				return { start, end: start + 1 };
+			}
+			currentCol += run.length;
+			i = textEnd;
+			continue;
+		}
+		for (const segment of graphemesOf(run)) {
 			const width = graphemeWidth(segment);
 			if (width > 0 && column >= currentCol && column < currentCol + width) {
 				return { start: currentCol, end: currentCol + width };
@@ -540,9 +791,15 @@ export function getOsc8LinkAtColumn(line: string, column: number): string | unde
 			i += ansi.length;
 			continue;
 		}
-		let textEnd = i;
-		while (textEnd < line.length && !extractAnsiCode(line, textEnd)) textEnd++;
-		for (const { segment } of getGraphemeSegmenter().segment(line.slice(i, textEnd))) {
+		const textEnd = textRunEnd(line, i);
+		const run = line.slice(i, textEnd);
+		if (isPrintableAscii(run)) {
+			if (column >= currentCol && column < currentCol + run.length) return activeUrl;
+			currentCol += run.length;
+			i = textEnd;
+			continue;
+		}
+		for (const segment of graphemesOf(run)) {
 			const width = segment === "\t" ? 3 : graphemeWidth(segment);
 			if (column >= currentCol && column < currentCol + width) return activeUrl;
 			currentCol += width;
@@ -570,21 +827,26 @@ export function normalizeTerminalOutput(str: string): string {
 			char === "\u0e33" ? "\u0e4d\u0e32" : "\u0ecd\u0eb2",
 		);
 	}
-	if (!normalized.includes("\t")) return normalized;
+	let tab = normalized.indexOf("\t");
+	if (tab === -1) return normalized;
+	let escapeIndex = normalized.indexOf("\x1b");
+	if (escapeIndex === -1) return normalized.replaceAll("\t", "   ");
 
 	let result = "";
-	let i = 0;
-	while (i < normalized.length) {
-		const ansi = extractAnsiCode(normalized, i);
-		if (ansi) {
-			result += ansi.code;
-			i += ansi.length;
-			continue;
+	let start = 0;
+	while (tab !== -1) {
+		if (escapeIndex !== -1 && escapeIndex < tab) {
+			// Keep tabs inside recognized control sequences, including OSC hyperlink targets.
+			const end = escapeIndex + (ansiCodeLength(normalized, escapeIndex) || 1);
+			if (tab < end) tab = normalized.indexOf("\t", end);
+			escapeIndex = normalized.indexOf("\x1b", end);
+		} else {
+			result += normalized.slice(start, tab) + "   ";
+			start = tab + 1;
+			tab = normalized.indexOf("\t", start);
 		}
-		result += normalized[i] === "\t" ? "   " : normalized[i];
-		i++;
 	}
-	return result;
+	return start === 0 ? normalized : result + normalized.slice(start);
 }
 
 /**
@@ -595,19 +857,27 @@ export function extractAnsiCode(str: string, pos: number): { code: string; lengt
 	return length > 0 ? { code: str.substring(pos, pos + length), length } : null;
 }
 
+const ASCII_WIDTH_SPECIAL = /[^\x20-\x7e]/g;
+
 /**
  * Width of a string made of printable ASCII, tabs, and ANSI escape sequences, or -1 if it contains
- * anything else. Matches `visibleWidth` for those strings without allocating.
+ * something that needs grapheme segmentation. Matches `visibleWidth` for those strings without allocating.
  */
 function asciiVisibleWidth(str: string): number {
 	let width = 0;
 	let i = 0;
 	while (i < str.length) {
-		const code = str.charCodeAt(i);
+		let code = str.charCodeAt(i);
 		if (code >= 0x20 && code <= 0x7e) {
-			width++;
-			i++;
-		} else if (code === 0x09) {
+			// Count the whole printable span before interpreting the next escape or Unicode character.
+			ASCII_WIDTH_SPECIAL.lastIndex = i + 1;
+			if (!ASCII_WIDTH_SPECIAL.test(str)) return width + str.length - i;
+			const end = ASCII_WIDTH_SPECIAL.lastIndex - 1;
+			width += end - i;
+			i = end;
+			code = str.charCodeAt(i);
+		}
+		if (code === 0x09) {
 			width += 3;
 			i++;
 		} else if (code === 0x1b) {
@@ -625,6 +895,17 @@ function asciiVisibleWidth(str: string): number {
 			// is beside it here (anything that would join it, such as a combining mark or a variation selector, is
 			// outside these ranges and takes the general path).
 			width++;
+			i++;
+		} else if (
+			(code >= 0x3400 && code <= 0x4dbf) ||
+			(code >= 0x4e00 && code <= 0x9fff) ||
+			(code >= 0xac00 && code <= 0xd7a3) ||
+			(code >= 0x3041 && code <= 0x3096) ||
+			(code >= 0x30a1 && code <= 0x30fa)
+		) {
+			// Ideographs, precomposed Hangul syllables and kana. A joining mark, jamo or
+			// variation selector falls through and remeasures the whole string as graphemes.
+			width += 2;
 			i++;
 		} else {
 			return -1;
@@ -936,7 +1217,7 @@ class AnsiCodeTracker {
 
 	/**
 	 * Get reset codes for attributes that need to be turned off at line end.
-	 * Underline must be closed to prevent bleeding into padding.
+	 * Underline and strikethrough must be closed to prevent bleeding into padding.
 	 * Active OSC 8 hyperlinks must be closed and re-opened on the next line.
 	 * Returns empty string if no attributes need closing.
 	 */
@@ -944,6 +1225,9 @@ class AnsiCodeTracker {
 		let result = "";
 		if (this.underline) {
 			result += "\x1b[24m"; // Underline off only
+		}
+		if (this.strikethrough) {
+			result += "\x1b[29m"; // Strikethrough off only, re-opened at line start via getActiveCodes()
 		}
 		if (this.activeHyperlink) {
 			result += formatOsc8Close(this.activeHyperlink.terminator); // Re-opened at line start via getActiveCodes()
@@ -971,10 +1255,6 @@ export function getActiveBackgroundAnsi(text: string): string {
 	const tracker = new AnsiCodeTracker();
 	updateTrackerFromText(text, tracker);
 	return tracker.getActiveBackgroundCode();
-}
-
-function* graphemeSegments(text: string): Generator<string> {
-	for (const { segment } of getGraphemeSegmenter().segment(text)) yield segment;
 }
 
 /**
@@ -1040,11 +1320,7 @@ function splitIntoTokensWithAnsi(text: string, widths?: number[]): string[] {
 		}
 
 		// Visible text runs up to the next escape sequence.
-		let end = text.indexOf("\x1b", i + 1);
-		while (end !== -1 && ansiCodeLength(text, end) === 0) {
-			end = text.indexOf("\x1b", end + 1);
-		}
-		if (end === -1) end = text.length;
+		const end = textRunEnd(text, i);
 
 		const chunk = text.slice(i, end);
 		// Printable ASCII characters are single graphemes, so skip the segmenter for them.
@@ -1064,7 +1340,7 @@ function splitIntoTokensWithAnsi(text: string, widths?: number[]): string[] {
 				start = runEnd;
 			}
 		} else {
-			for (const segment of graphemeSegments(chunk)) {
+			const take = (segment: string): void => {
 				const segmentIsSpace = segment === " ";
 				if (!segmentIsSpace && cjkBreakRegex.test(segment)) {
 					flushCurrent();
@@ -1072,9 +1348,14 @@ function splitIntoTokensWithAnsi(text: string, widths?: number[]): string[] {
 					pendingAnsi = "";
 					tokens.push(token);
 					widths?.push(-1);
-					continue;
+					return;
 				}
 				addSegment(segment, segmentIsSpace, -1);
+			};
+			if (isStandaloneRun(chunk)) {
+				for (const segment of chunk) take(segment);
+			} else {
+				for (const { segment } of getGraphemeSegmenter().segment(chunk)) take(segment);
 			}
 		}
 
@@ -1106,6 +1387,30 @@ export function splitIntoTokensWithAnsiForTest(text: string, widths?: number[]):
 }
 
 /**
+ * For tests: the tokens scanPrintableAscii() finds in a line of printable ASCII and escape sequences, each with its width
+ * and whether it is spaces and has escape sequences; undefined for any other line.
+ */
+export function scanPrintableAsciiForTest(
+	text: string,
+): { width: number; tokens: { text: string; width: number; spaces: boolean; codes: boolean }[] } | undefined {
+	const width = scanPrintableAscii(text);
+	if (width === -1) return undefined;
+	const tokens: { text: string; width: number; spaces: boolean; codes: boolean }[] = [];
+	let start = 0;
+	for (let index = 0; index < scannedCount; index++) {
+		const info = scannedInfo[index]!;
+		tokens.push({
+			text: text.slice(start, scannedEnds[index]),
+			width: info >> 2,
+			spaces: (info & 1) !== 0,
+			codes: (info & 2) !== 0,
+		});
+		start = scannedEnds[index]!;
+	}
+	return { width, tokens };
+}
+
+/**
  * Wrap text with ANSI codes preserved.
  *
  * ONLY does word wrapping - NO padding, NO background colors.
@@ -1121,8 +1426,70 @@ export function splitIntoTokensWithAnsiForTest(text: string, widths?: number[]):
  * whole, and a cached line kept as such a tree retains several times its own size. Converting a string to a number
  * reads it whole, so V8 flattens it in place; the strings' values do not change.
  */
-export function flattenLines(lines: readonly string[]): void {
-	for (const line of lines) Number(line);
+/** internLine()'s lines, by their text. */
+const internedLines = new Map<string, string>();
+/** Lines whose text before padding is at most this long are drawn alike often enough to be interned (internLine()). */
+export const INTERNED_LINE_LENGTH = 32;
+/** How many lines internLine() keeps before it starts again. */
+const INTERNED_LINES_KEPT = 1024;
+// Most padded rows fit in 256 UTF-16 code units. One synchronous cache insertion uses the scratch space at a time.
+const ROW_COPY_BYTES = 512;
+let rowCopyBuffer: Buffer | undefined;
+
+/**
+ * The line drawn for `line` that is kept for lines of the same text: for the short lines many components draw alike (a
+ * blank line of a width, a line of background only, a code fence), so that a long transcript keeps one copy of each instead
+ * of one per line (2,292 entries: about 12,000 such lines, 3 MB). Bounded: it starts again once it holds
+ * INTERNED_LINES_KEPT lines. The text is the same: only which string holds it differs.
+ */
+export function internLine(line: string): string {
+	const known = internedLines.get(line);
+	if (known !== undefined) return known;
+	if (internedLines.size >= INTERNED_LINES_KEPT) internedLines.clear();
+	// A short substring can share the entire tool output it came from. Keep a copy
+	// of its UTF-16 code units so the cache and its callers can release that output.
+	let owned: string;
+	if (typeof Buffer === "undefined") {
+		owned = line.split("").join("");
+	} else if (line.length <= ROW_COPY_BYTES / 2) {
+		rowCopyBuffer ??= Buffer.allocUnsafe(ROW_COPY_BYTES);
+		const length = rowCopyBuffer.write(line, 0, line.length * 2, "utf16le");
+		owned = rowCopyBuffer.toString("utf16le", 0, length);
+	} else {
+		owned = Buffer.from(line, "utf16le").toString("utf16le");
+	}
+	internedLines.set(owned, owned);
+	return owned;
+}
+
+export function flattenLines(lines: readonly string[], start = 0): void {
+	for (let i = start; i < lines.length; i++) Number(lines[i]);
+}
+
+/** A scanned ASCII+ANSI wrap stopped at a row boundary with no active ANSI or OSC state. */
+export interface AnsiWrapCheckpoint {
+	width: number;
+	prefix: string;
+	offset: number;
+	rows: number;
+}
+
+interface StreamingWrap {
+	previous?: AnsiWrapCheckpoint;
+	next?: AnsiWrapCheckpoint;
+	shared: number;
+}
+
+/** Wraps an extending paragraph, returning only rows after its unchanged prefix when a checkpoint can be reused. */
+export function wrapStreamingParagraph(
+	text: string,
+	width: number,
+	previous?: AnsiWrapCheckpoint,
+): StreamingWrap & { lines: string[] } {
+	const wrap: StreamingWrap = { previous, shared: 0 };
+	const lines =
+		text.includes("\n") || text.includes("\r") ? wrapTextWithAnsi(text, width) : wrapSingleLine(text, width, wrap);
+	return { ...wrap, lines };
 }
 
 export function wrapTextWithAnsi(text: string, width: number): string[] {
@@ -1156,12 +1523,257 @@ export function wrapTextWithAnsi(text: string, width: number): string[] {
 	return result.length > 0 ? result : [""];
 }
 
-function wrapSingleLine(line: string, width: number): string[] {
+/**
+ * The tokens of the line scanPrintableAscii() read last: where each ends, and its width with what it holds (bit 0: it is
+ * spaces, bit 1: it has escape sequences). Kept from line to line; only wrapSingleLine() reads them, before scanning again.
+ */
+let scannedEnds = new Int32Array(64);
+let scannedInfo = new Int32Array(64);
+let scannedCount = 0;
+
+function addScannedToken(end: number, width: number, spaces: boolean, codes: boolean): void {
+	if (scannedCount === scannedEnds.length) {
+		const ends = new Int32Array(scannedCount * 2);
+		ends.set(scannedEnds);
+		scannedEnds = ends;
+		const info = new Int32Array(scannedCount * 2);
+		info.set(scannedInfo);
+		scannedInfo = info;
+	}
+	scannedEnds[scannedCount] = end;
+	scannedInfo[scannedCount] = (width << 2) | (codes ? 2 : 0) | (spaces ? 1 : 0);
+	scannedCount++;
+}
+
+/**
+ * The visible width of a line of printable ASCII and escape sequences, with its tokens (those splitIntoTokensWithAnsi()
+ * gives it) left in scannedEnds and scannedInfo; -1 for any other line. Each token is a piece of the line, cut where a run
+ * of spaces meets a run of other characters: codes between a word and the space after it end the word, codes between a
+ * space and the word after it start the word, and codes between two runs of the same kind stay inside the token. One
+ * pass measures the line and finds its tokens, where wrapping it took a pass to measure, one to split the line into
+ * strings built a run at a time, and an array entry for each token.
+ */
+function scanPrintableAscii(text: string): number {
+	scannedCount = 0;
+	let total = 0;
+	let tokenStart = 0;
+	let tokenWidth = 0;
+	let tokenCodes = false;
+	// The kind of the token being read: 0 before any visible character, 1 spaces, 2 other characters.
+	let kind = 0;
+	let i = 0;
+	while (i < text.length) {
+		const code = text.charCodeAt(i);
+		if (code === 0x1b) {
+			const codesStart = i;
+			do {
+				const length = ansiCodeLength(text, i);
+				if (length === 0) return -1;
+				i += length;
+			} while (i < text.length && text.charCodeAt(i) === 0x1b);
+			if (i < text.length) {
+				const nextKind = text.charCodeAt(i) === 0x20 ? 1 : 2;
+				if (kind !== 0 && kind !== nextKind) {
+					if (kind === 2) {
+						// Codes between a word and the space after it end the word.
+						addScannedToken(i, tokenWidth, false, true);
+						tokenStart = i;
+						tokenCodes = false;
+					} else {
+						// Codes between a space and the word after it start the word.
+						addScannedToken(codesStart, tokenWidth, true, tokenCodes);
+						tokenStart = codesStart;
+						tokenCodes = true;
+					}
+					tokenWidth = 0;
+					kind = nextKind;
+					continue;
+				}
+			}
+			tokenCodes = true;
+			continue;
+		}
+		if (code < 0x20 || code > 0x7e) return -1;
+		const charKind = code === 0x20 ? 1 : 2;
+		if (kind !== charKind) {
+			if (kind !== 0) {
+				addScannedToken(i, tokenWidth, kind === 1, tokenCodes);
+				tokenStart = i;
+				tokenWidth = 0;
+				tokenCodes = false;
+			}
+			kind = charKind;
+		}
+		tokenWidth++;
+		total++;
+		i++;
+	}
+	if (tokenStart < text.length) addScannedToken(text.length, tokenWidth, kind !== 2, tokenCodes);
+	return total;
+}
+
+/**
+ * wrapSingleLine() of a line scanPrintableAscii() has just read, from its tokens: the same lines, without the passes
+ * over code-free tokens that only look for codes. Undefined when a token is wider than the line, which the general path
+ * breaks up.
+ */
+function wrapScannedLine(
+	line: string,
+	width: number,
+	checkpoint?: StreamingWrap,
+	previous?: AnsiWrapCheckpoint,
+): string[] | undefined {
+	const offset = previous?.offset ?? 0;
+	const wrapped: string[] = [];
+	const tracker = new AnsiCodeTracker();
+	// (A tracker that has seen no codes has none to give.)
+	let tracked = false;
+	let currentLine = "";
+	let currentVisibleLength = 0;
+	let start = offset;
+	let nextOffset = 0;
+	let nextRows = 0;
+	let nextPrefixEnd = 0;
+	for (let index = 0; index < scannedCount; index++) {
+		const end = scannedEnds[index]! + offset;
+		const info = scannedInfo[index]!;
+		const tokenStart = start;
+		const token = line.slice(start, end);
+		start = end;
+		const tokenVisibleLength = info >> 2;
+		const isWhitespace = (info & 1) !== 0;
+		const hasCodes = (info & 2) !== 0;
+		if (tokenVisibleLength > width && !isWhitespace) return undefined;
+
+		const totalNeeded = currentVisibleLength + tokenVisibleLength;
+		if (totalNeeded > width && currentVisibleLength > 0) {
+			let lineToWrap = currentLine.trimEnd();
+			if (isWhitespace && hasCodes) {
+				lineToWrap += extractAnsiCodes(token);
+				updateTrackerFromText(token, tracker);
+				tracked = true;
+			}
+			if (tracked) {
+				const lineEndReset = tracker.getLineEndReset();
+				if (lineEndReset) {
+					lineToWrap += lineEndReset;
+				}
+			}
+			wrapped.push(lineToWrap);
+			if (isWhitespace) {
+				currentLine = tracked ? tracker.getActiveCodes() : "";
+				currentVisibleLength = 0;
+				continue;
+			}
+			// The break happened before this word and consumed no part of it. Two later tokens
+			// ensure the word and its delimiter are settled even if more text is appended.
+			if (checkpoint && index + 2 < scannedCount && !tracker.hasActiveCodes()) {
+				nextOffset = tokenStart;
+				nextRows = wrapped.length;
+				nextPrefixEnd = scannedEnds[index + 1]! + offset;
+			}
+			currentLine = tracked ? tracker.getActiveCodes() + token : token;
+			currentVisibleLength = tokenVisibleLength;
+		} else if (isWhitespace && totalNeeded > width && hasCodes) {
+			currentLine += extractAnsiCodes(token);
+		} else {
+			currentLine += token;
+			currentVisibleLength += tokenVisibleLength;
+		}
+
+		if (hasCodes) {
+			updateTrackerFromText(token, tracker);
+			tracked = true;
+		}
+	}
+
+	if (currentLine) {
+		wrapped.push(currentLine);
+	}
+
+	if (checkpoint) {
+		checkpoint.next =
+			nextOffset > 0
+				? {
+						width,
+						prefix: line.slice(0, nextPrefixEnd),
+						offset: nextOffset,
+						rows: (previous?.rows ?? 0) + nextRows,
+					}
+				: previous;
+	}
+	return wrapped.length > 0 ? wrapped.map((wrappedLine) => wrappedLine.trimEnd()) : [""];
+}
+
+/** A plain ASCII output row is one contiguous slice, including any indentation.
+ * Emit it at the next word boundary or cut a single overlong word at the column limit.
+ */
+function wrapPlainAscii(line: string, width: number): string[] {
+	if (line.length <= width) return [line];
+	const rows: string[] = [];
+	let rowStart = 0;
+	let pos = 0;
+	while (pos < line.length) {
+		const space = line.charCodeAt(pos) === 32;
+		let end: number;
+		if (space) {
+			end = pos + 1;
+			while (end < line.length && line.charCodeAt(end) === 32) end++;
+		} else {
+			end = line.indexOf(" ", pos);
+			if (end < 0) end = line.length;
+		}
+		if (end - rowStart > width && pos > rowStart) {
+			rows.push(line.slice(rowStart, pos).trimEnd());
+			rowStart = space ? end : pos;
+		}
+		if (!space) {
+			while (end - rowStart > width) {
+				rows.push(line.slice(rowStart, rowStart + width));
+				rowStart += width;
+			}
+		}
+		pos = end;
+	}
+	if (rowStart < line.length) rows.push(line.slice(rowStart).trimEnd());
+	// A short slice can keep a multi-megabyte input alive after wrapping drops
+	// its whitespace. Detach the small result in this case; plain rows contain no LF.
+	if (line.length >= 65536 && rows.length * width < line.length / 4) {
+		return new TextDecoder().decode(new TextEncoder().encode(rows.join("\n"))).split("\n");
+	}
+	return rows;
+}
+
+function wrapSingleLine(line: string, width: number, checkpoint?: StreamingWrap): string[] {
 	if (!line) {
 		return [""];
 	}
+	// ASCII and its control sequences occupy at most one cell per code unit, except for tabs.
+	if (line.length <= width && !/[\t\x7f-\uffff]/.test(line)) return [line];
 
-	const visibleLength = visibleWidth(line);
+	if (width > 0 && Number.isInteger(width) && isPrintableAscii(line)) return wrapPlainAscii(line, width);
+
+	const previous = checkpoint?.previous;
+	if (checkpoint && previous && previous.width === width && startsWithText(line, previous.prefix)) {
+		if (scanPrintableAscii(line.slice(previous.offset)) !== -1) {
+			const lines = wrapScannedLine(line, width, checkpoint, previous);
+			if (lines) {
+				checkpoint.shared = previous.rows;
+				return lines;
+			}
+		}
+	}
+
+	const scannedWidth = scanPrintableAscii(line);
+	if (scannedWidth !== -1) {
+		if (scannedWidth <= width) {
+			return [line];
+		}
+		const scannedLines = wrapScannedLine(line, width, checkpoint);
+		if (scannedLines) return scannedLines;
+	}
+
+	const visibleLength = scannedWidth !== -1 ? scannedWidth : visibleWidth(line);
 	if (visibleLength <= width) {
 		return [line];
 	}
@@ -1178,11 +1790,13 @@ function wrapSingleLine(line: string, width: number): string[] {
 		const token = tokens[index]!;
 		const knownWidth = widths[index]!;
 		const tokenVisibleLength = knownWidth >= 0 ? knownWidth : visibleWidth(token);
-		const isWhitespace = token.trim() === "";
+		const isWhitespace = isWhitespaceToken(token);
 
 		// Token itself is too long - break it character by character
 		if (tokenVisibleLength > width && !isWhitespace) {
 			if (currentLine) {
+				// Trim before adding the reset, which would otherwise block the final trimEnd()
+				currentLine = currentLine.trimEnd();
 				// Add specific reset for underline only (preserves background)
 				const lineEndReset = tracker.getLineEndReset();
 				if (lineEndReset) {
@@ -1209,6 +1823,12 @@ function wrapSingleLine(line: string, width: number): string[] {
 		if (totalNeeded > width && currentVisibleLength > 0) {
 			// Trim trailing whitespace, then add underline reset (not full reset, to preserve background)
 			let lineToWrap = currentLine.trimEnd();
+			if (isWhitespace) {
+				// The dropped space may carry codes (e.g. closing a styled word). Keep them on the wrapped line so
+				// the style ends there and is not re-opened on the next line.
+				lineToWrap += extractAnsiCodes(token);
+				updateTrackerFromText(token, tracker);
+			}
 			const lineEndReset = tracker.getLineEndReset();
 			if (lineEndReset) {
 				lineToWrap += lineEndReset;
@@ -1218,10 +1838,14 @@ function wrapSingleLine(line: string, width: number): string[] {
 				// Don't start new line with whitespace
 				currentLine = tracker.getActiveCodes();
 				currentVisibleLength = 0;
-			} else {
-				currentLine = tracker.getActiveCodes() + token;
-				currentVisibleLength = tokenVisibleLength;
+				continue;
 			}
+			currentLine = tracker.getActiveCodes() + token;
+			currentVisibleLength = tokenVisibleLength;
+		} else if (isWhitespace && totalNeeded > width && token.includes("\x1b")) {
+			// Whitespace wider than an empty line. Plain spaces are removed by the final trimEnd(), but codes after
+			// them (e.g. a trailing reset) would block that and leave the line wider than width. Keep only the codes.
+			currentLine += extractAnsiCodes(token);
 		} else {
 			// Add to current line
 			currentLine += token;
@@ -1261,60 +1885,44 @@ function breakLongWord(word: string, width: number, tracker: AnsiCodeTracker): s
 	let currentLine = tracker.getActiveCodes();
 	let currentWidth = 0;
 
-	// First, separate ANSI codes from visible content
-	// We need to handle ANSI codes specially since they're not graphemes
+	const finishRow = (): void => {
+		lines.push(currentLine + tracker.getLineEndReset());
+		currentLine = tracker.getActiveCodes();
+		currentWidth = 0;
+	};
 	let i = 0;
-	const segments: Array<{ type: "ansi" | "grapheme"; value: string }> = [];
-
 	while (i < word.length) {
-		const ansiResult = extractAnsiCode(word, i);
-		if (ansiResult) {
-			segments.push({ type: "ansi", value: ansiResult.code });
-			i += ansiResult.length;
-		} else {
-			// Find the next ANSI code or end of string
-			let end = i;
-			while (end < word.length) {
-				const nextAnsi = extractAnsiCode(word, end);
-				if (nextAnsi) break;
-				end++;
+		const ansi = extractAnsiCode(word, i);
+		if (ansi) {
+			currentLine += ansi.code;
+			tracker.process(ansi.code);
+			i += ansi.length;
+			continue;
+		}
+		const end = textRunEnd(word, i);
+		const chunk = word.slice(i, end);
+		if (width > 0 && Number.isInteger(width) && isPrintableAscii(chunk)) {
+			while (i < end) {
+				if (currentWidth >= width) finishRow();
+				const count = Math.min(end - i, width - currentWidth);
+				currentLine += word.slice(i, i + count);
+				i += count;
+				currentWidth += count;
 			}
-			// Segment this non-ANSI portion into graphemes
-			const textPortion = word.slice(i, end);
-			for (const seg of getGraphemeSegmenter().segment(textPortion)) {
-				segments.push({ type: "grapheme", value: seg.segment });
+		} else {
+			const take = (segment: string): void => {
+				const cells = visibleWidth(segment);
+				if (currentWidth + cells > width) finishRow();
+				currentLine += segment;
+				currentWidth += cells;
+			};
+			if (isStandaloneRun(chunk)) {
+				for (const segment of chunk) take(segment);
+			} else {
+				for (const { segment } of getGraphemeSegmenter().segment(chunk)) take(segment);
 			}
 			i = end;
 		}
-	}
-
-	// Now process segments
-	for (const seg of segments) {
-		if (seg.type === "ansi") {
-			currentLine += seg.value;
-			tracker.process(seg.value);
-			continue;
-		}
-
-		const grapheme = seg.value;
-		// Skip empty graphemes to avoid issues with string-width calculation
-		if (!grapheme) continue;
-
-		const graphemeWidth = visibleWidth(grapheme);
-
-		if (currentWidth + graphemeWidth > width) {
-			// Add specific reset for underline only (preserves background)
-			const lineEndReset = tracker.getLineEndReset();
-			if (lineEndReset) {
-				currentLine += lineEndReset;
-			}
-			lines.push(currentLine);
-			currentLine = tracker.getActiveCodes();
-			currentWidth = 0;
-		}
-
-		currentLine += grapheme;
-		currentWidth += graphemeWidth;
 	}
 
 	if (currentLine) {
@@ -1457,18 +2065,35 @@ export function truncateToWidth(
 	const hasTabs = text.includes("\t");
 
 	if (!hasAnsi && !hasTabs) {
-		for (const { segment } of getGraphemeSegmenter().segment(text)) {
-			const width = graphemeWidth(segment);
-			if (keepContiguousPrefix && keptWidth + width <= targetWidth) {
-				result += segment;
-				keptWidth += width;
-			} else {
-				keepContiguousPrefix = false;
+		if (isStandaloneRun(text)) {
+			for (const segment of text) {
+				const width = graphemeWidth(segment);
+				if (keepContiguousPrefix && keptWidth + width <= targetWidth) {
+					result += segment;
+					keptWidth += width;
+				} else {
+					keepContiguousPrefix = false;
+				}
+				visibleSoFar += width;
+				if (visibleSoFar > maxWidth) {
+					overflowed = true;
+					break;
+				}
 			}
-			visibleSoFar += width;
-			if (visibleSoFar > maxWidth) {
-				overflowed = true;
-				break;
+		} else {
+			for (const { segment } of getGraphemeSegmenter().segment(text)) {
+				const width = graphemeWidth(segment);
+				if (keepContiguousPrefix && keptWidth + width <= targetWidth) {
+					result += segment;
+					keptWidth += width;
+				} else {
+					keepContiguousPrefix = false;
+				}
+				visibleSoFar += width;
+				if (visibleSoFar > maxWidth) {
+					overflowed = true;
+					break;
+				}
 			}
 		}
 		exhaustedInput = !overflowed;
@@ -1512,24 +2137,48 @@ export function truncateToWidth(
 				end++;
 			}
 
-			for (const { segment } of getGraphemeSegmenter().segment(text.slice(i, end))) {
-				const width = graphemeWidth(segment);
-				if (keepContiguousPrefix && keptWidth + width <= targetWidth) {
-					if (pendingAnsi) {
-						result += pendingAnsi;
+			const run = text.slice(i, end);
+			if (isStandaloneRun(run)) {
+				for (const segment of run) {
+					const width = graphemeWidth(segment);
+					if (keepContiguousPrefix && keptWidth + width <= targetWidth) {
+						if (pendingAnsi) {
+							result += pendingAnsi;
+							pendingAnsi = "";
+						}
+						result += segment;
+						keptWidth += width;
+					} else {
+						keepContiguousPrefix = false;
 						pendingAnsi = "";
 					}
-					result += segment;
-					keptWidth += width;
-				} else {
-					keepContiguousPrefix = false;
-					pendingAnsi = "";
-				}
 
-				visibleSoFar += width;
-				if (visibleSoFar > maxWidth) {
-					overflowed = true;
-					break;
+					visibleSoFar += width;
+					if (visibleSoFar > maxWidth) {
+						overflowed = true;
+						break;
+					}
+				}
+			} else {
+				for (const { segment } of getGraphemeSegmenter().segment(run)) {
+					const width = graphemeWidth(segment);
+					if (keepContiguousPrefix && keptWidth + width <= targetWidth) {
+						if (pendingAnsi) {
+							result += pendingAnsi;
+							pendingAnsi = "";
+						}
+						result += segment;
+						keptWidth += width;
+					} else {
+						keepContiguousPrefix = false;
+						pendingAnsi = "";
+					}
+
+					visibleSoFar += width;
+					if (visibleSoFar > maxWidth) {
+						overflowed = true;
+						break;
+					}
 				}
 			}
 			if (overflowed) {
@@ -1573,19 +2222,33 @@ export function sliceWithWidth(
 	while (i < line.length) {
 		const ansi = extractAnsiCode(line, i);
 		if (ansi) {
+			// APC sequences (cursor markers) are positional one-shot commands, not persistent style
+			// state, so codes before the range carry over only when they are not APC.
 			if (currentCol >= startCol && currentCol < endCol) {
 				// Keep original order: codes from before the range must precede codes at the boundary
 				result += pendingAnsi + ansi.code;
 				pendingAnsi = "";
-			} else if (currentCol < startCol) pendingAnsi += ansi.code;
+			} else if (currentCol < startCol && !ansi.code.startsWith("\x1b_")) pendingAnsi += ansi.code;
 			i += ansi.length;
 			continue;
 		}
 
-		let textEnd = i;
-		while (textEnd < line.length && !extractAnsiCode(line, textEnd)) textEnd++;
-
-		for (const { segment } of getGraphemeSegmenter().segment(line.slice(i, textEnd))) {
+		const textEnd = textRunEnd(line, i);
+		const run = line.slice(i, textEnd);
+		if (isPrintableAscii(run)) {
+			const start = Math.max(0, Math.ceil(startCol - currentCol));
+			const end = Math.min(run.length, strict ? Math.floor(endCol - currentCol) : Math.ceil(endCol - currentCol));
+			if (start < end) {
+				result += pendingAnsi + run.slice(start, end);
+				resultWidth += end - start;
+				pendingAnsi = "";
+			}
+			currentCol += run.length;
+			if (currentCol >= endCol) break;
+			i = textEnd;
+			continue;
+		}
+		for (const segment of graphemesOf(run)) {
 			const w = graphemeWidth(segment);
 			const inRange = currentCol >= startCol && currentCol < endCol;
 			const fits = !strict || currentCol + w <= endCol;
@@ -1655,10 +2318,32 @@ export function extractSegments(
 			continue;
 		}
 
-		let textEnd = i;
-		while (textEnd < line.length && !extractAnsiCode(line, textEnd)) textEnd++;
-
-		for (const { segment } of getGraphemeSegmenter().segment(line.slice(i, textEnd))) {
+		const textEnd = textRunEnd(line, i);
+		const run = line.slice(i, textEnd);
+		if (beforeEnd <= afterStart && isPrintableAscii(run)) {
+			const beforeCount = Math.min(run.length, Math.floor(beforeEnd - currentCol));
+			if (beforeCount > 0) {
+				before += pendingAnsiBefore + run.slice(0, beforeCount);
+				pendingAnsiBefore = "";
+				beforeWidth += beforeCount;
+			}
+			const start = Math.max(0, Math.ceil(afterStart - currentCol));
+			const end = Math.min(
+				run.length,
+				strictAfter ? Math.floor(afterEnd - currentCol) : Math.ceil(afterEnd - currentCol),
+			);
+			if (start < end) {
+				if (!afterStarted) after += pooledStyleTracker.getActiveCodes();
+				afterStarted = true;
+				after += run.slice(start, end);
+				afterWidth += end - start;
+			}
+			currentCol += run.length;
+			if (afterLen <= 0 ? currentCol >= beforeEnd : currentCol >= afterEnd) break;
+			i = textEnd;
+			continue;
+		}
+		for (const segment of graphemesOf(run)) {
 			const w = graphemeWidth(segment);
 
 			if (currentCol < beforeEnd && currentCol + w <= beforeEnd) {

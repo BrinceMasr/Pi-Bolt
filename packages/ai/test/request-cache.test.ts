@@ -1,6 +1,9 @@
+import { zstdDecompressSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { stream as streamAnthropic } from "../src/api/anthropic-messages.ts";
+import { stream as streamAzure } from "../src/api/azure-openai-responses.ts";
 import { stream as streamGoogle } from "../src/api/google-generative-ai.ts";
+import { stream as streamCodex } from "../src/api/openai-codex-responses.ts";
 import { stream as streamCompletions } from "../src/api/openai-completions.ts";
 import { stream as streamResponses } from "../src/api/openai-responses.ts";
 import type {
@@ -15,7 +18,7 @@ import type {
 	ToolResultMessage,
 	TranscriptContext,
 } from "../src/types.ts";
-import { requestCacheStats, setRequestCacheEnabled } from "../src/utils/request-cache.ts";
+import { beginRequestCache, requestCacheStats, setRequestCacheEnabled } from "../src/utils/request-cache.ts";
 import { normalizeContext } from "../src/utils/transcript.ts";
 
 /**
@@ -205,11 +208,65 @@ const ADAPTERS: Adapter[] = [
 			model("google-generative-ai", "gemini-3-pro", "google"),
 			model("google-generative-ai", "gemini-3-pro", "google", { input: ["text"] }),
 			model("google-generative-ai", "claude-x", "google"),
+			// Unsigned calls of the current turn are signed after conversion (#12420).
+			model("google-generative-ai", "gemini-4-argon", "google"),
 		] as Model<Api>[],
 		send: (m, context, o) => streamGoogle(m as Model<"google-generative-ai">, context, common(o)).result(),
-		signature: (rng) => pick(rng, ["c2lnbmF0dXJl", "", undefined]),
+		signature: (rng) => pick(rng, ["c2lnbmF0dXJl", "c2ln_bmF0-dXJl", "", undefined]),
 	},
 ];
+
+/** A ChatGPT token Codex accepts: its account id is read from the payload. */
+const CODEX_TOKEN = `aaa.${Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acc" } })).toString("base64")}.bbb`;
+
+/** Codex over SSE (a zstd-compressed body). Not a sender in the other adapters' conversations, which stay as they were. */
+const CODEX_ADAPTER: Adapter = {
+	name: "openai-codex-responses",
+	models: [
+		model("openai-codex-responses", "gpt-c", "openai-codex", { reasoning: true }),
+		model("openai-codex-responses", "gpt-c", "openai-codex", { reasoning: true, input: ["text"] }),
+		model("openai-codex-responses", "gpt-d", "openai-codex", {
+			reasoning: true,
+			compat: { supportsMidConvoSystemMessages: true, supportsAdditionalTools: true },
+		}),
+		model("openai-codex-responses", "gpt-c", "openai-codex", { compat: { supportsToolSearch: true } }),
+		model("openai-codex-responses", "gpt-c", "opencode", { compat: { supportsStrictMode: false } }),
+	] as Model<Api>[],
+	send: (m, context, o) =>
+		streamCodex(m as Model<"openai-codex-responses">, context, {
+			...common(o),
+			apiKey: CODEX_TOKEN,
+			transport: "sse",
+			reasoningEffort: o.reasoning,
+		}).result(),
+	signature: (rng, sender) =>
+		sender.api === "openai-codex-responses" || sender.api === "openai-responses"
+			? pick(rng, ['{"type":"reasoning","id":"rs_1","summary":[]}', undefined])
+			: pick(rng, ["sig", undefined]),
+};
+
+/** Azure OpenAI Responses. Not a sender in the other adapters' conversations either. */
+const AZURE_ADAPTER: Adapter = {
+	name: "azure-openai-responses",
+	models: [
+		model("azure-openai-responses", "gpt-a", "azure"),
+		model("azure-openai-responses", "gpt-a", "azure", { input: ["text"] }),
+		model("azure-openai-responses", "gpt-b", "azure", {
+			reasoning: true,
+			compat: { supportsMidConvoSystemMessages: true, supportsAdditionalTools: true },
+		}),
+		model("azure-openai-responses", "gpt-a", "openai", { compat: { supportsToolSearch: true } }),
+	] as Model<Api>[],
+	send: (m, context, o) =>
+		streamAzure(m as Model<"azure-openai-responses">, context, {
+			...common(o),
+			reasoningEffort: o.reasoning,
+		}).result(),
+	signature: (rng, sender) =>
+		sender.api === "azure-openai-responses" || sender.api === "openai-responses"
+			? pick(rng, ['{"type":"reasoning","id":"rs_1","summary":[]}', undefined])
+			: pick(rng, ["sig", undefined]),
+};
 
 const ERROR_RESPONSE = () =>
 	new Response(JSON.stringify({ error: { message: "rejected", type: "invalid_request_error" } }), {
@@ -223,6 +280,12 @@ function recordingFetch(bodies: string[]): FetchFunction {
 		const body = init?.body;
 		// Yield first, so that overlapping requests interleave.
 		await Promise.resolve();
+		if (body instanceof Uint8Array) {
+			// Codex: the bytes sent, and the JSON they compress.
+			const json = Buffer.from(zstdDecompressSync(body)).toString("utf8");
+			bodies.push(`${Buffer.from(body).toString("base64")}\n${json}`);
+			return ERROR_RESPONSE();
+		}
 		bodies.push(body instanceof Blob ? await body.text() : String(body));
 		return ERROR_RESPONSE();
 	};
@@ -305,12 +368,15 @@ class Conversation {
 			]);
 			const name = pick(rng, ["read", "bash"]);
 			this.pendingCalls.push({ id, name });
+			const path = chance(rng, 0.5) ? `f${n}.ts` : undefined;
 			content.push({
 				type: "toolCall",
 				id,
 				name,
-				arguments: chance(rng, 0.5) ? { path: `f${n}.ts` } : { command: `echo ${text(rng, n).slice(0, 20)}`, n },
+				arguments: path ? { path } : { command: `echo ${text(rng, n).slice(0, 20)}`, n },
 				...(chance(rng, 0.2) ? { thoughtSignature: "dGhvdWdodA==" } : {}),
+				// The arguments text as an OpenAI Responses model streamed it (#12444).
+				...(path && chance(rng, 0.3) ? { rawArguments: `{ "path": "${path}" }` } : {}),
 			});
 		}
 		const stopReason = pick(rng, ["toolUse", "stop", "stop", "error", "aborted", "length"] as const);
@@ -527,11 +593,91 @@ afterEach(() => {
 	vi.unstubAllGlobals();
 });
 
+describe("request cache order across branches", () => {
+	it("drops an unvisited suffix while an overlapping request finishes the longer branch", () => {
+		const start = () => {
+			const run = beginRequestCache("order", { sessionId: "overlapping-branches", immutableMessages: true }, []);
+			if (!run) throw new Error("expected an active cache");
+			return run;
+		};
+		const a = {},
+			b = {};
+		const convert = vi.fn(() => ({}));
+		for (let warm = 0; warm < 2; warm++) {
+			const run = start();
+			for (const source of [a, b]) run.derive(source, "", convert);
+			run.end();
+		}
+		// Publishing a changed branch must not change the values visible to its older reader.
+		const oldReader = start();
+		const otherBranch = start();
+		const changed = otherBranch.derive(a, "different", convert);
+		otherBranch.end();
+		convert.mockClear();
+		expect(oldReader.derive(a, "", convert)).not.toBe(changed);
+		oldReader.derive(b, "", convert);
+		expect(convert).not.toHaveBeenCalled();
+		oldReader.end();
+
+		const short = start();
+		const long = start();
+		convert.mockClear();
+		const fromShort = short.derive(a, "", convert);
+		expect(long.derive(a, "", convert)).toBe(fromShort);
+		long.derive(b, "", convert);
+		long.end();
+		short.end();
+		expect(convert).not.toHaveBeenCalled();
+		const resumed = start();
+		expect(resumed.derive(a, "", convert)).toBe(fromShort);
+		resumed.derive(b, "", convert);
+		resumed.end();
+		expect(convert).toHaveBeenCalledTimes(1);
+	});
+
+	it("clears an old group when a later source is pending or reconversion throws", () => {
+		const start = () => {
+			const run = beginRequestCache("order", { sessionId: "partial-conversion", immutableMessages: true }, []);
+			if (!run) throw new Error("expected an active cache");
+			return run;
+		};
+		const sources = [{}, { stopReason: "stop" }];
+		const convert = vi.fn((out: unknown[]) => {
+			out.push({});
+		});
+		function send(extra: string) {
+			const run = start();
+			try {
+				run.unit(sources, extra, [], convert);
+			} finally {
+				run.end();
+			}
+		}
+		send("a");
+		send("a");
+		convert.mockClear();
+		send("a");
+		expect(convert).not.toHaveBeenCalled();
+		sources[1].stopReason = "pending";
+		send("a");
+		sources[1].stopReason = "stop";
+		send("a");
+		expect(convert).toHaveBeenCalledTimes(2);
+		convert.mockImplementationOnce(() => {
+			throw new Error("conversion failed");
+		});
+		expect(() => send("b")).toThrow("conversion failed");
+		send("a");
+		expect(convert).toHaveBeenCalledTimes(4);
+	});
+});
+
 describe("request cache: cached and uncached request bodies are byte-identical", () => {
-	for (const adapter of ADAPTERS) {
+	for (const adapter of [...ADAPTERS, CODEX_ADAPTER, AZURE_ADAPTER]) {
 		it(`random conversations (${adapter.name})`, async () => {
 			const before = requestCacheStats();
 			let requests = 0;
+			let bodies = 0;
 			for (let seed = 1; seed <= SEEDS; seed++) {
 				const rng = mulberry32(seed * 7919 + ADAPTERS.indexOf(adapter) * 104729);
 				const conversations = [new Conversation(rng, adapter), new Conversation(rng, adapter)];
@@ -563,6 +709,7 @@ describe("request cache: cached and uncached request bodies are byte-identical",
 						: undefined;
 					const { expected, actual } = await sendBoth(adapter, m, context, options, overlapping);
 					requests++;
+					bodies += expected.length;
 					if (process.env.W3_DEBUG && request % 15 === 0)
 						console.log(
 							adapter.name,
@@ -587,6 +734,8 @@ describe("request cache: cached and uncached request bodies are byte-identical",
 			if (process.env.W3_DEBUG)
 				console.log(adapter.name, requests, after.units - before.units, after.derived - before.derived);
 			expect(requests).toBe(SEEDS * REQUESTS);
+			// Most requests reached the fake upstream (some conversations are rejected before a request is built).
+			expect(bodies).toBeGreaterThan(requests * 0.75);
 			expect(after.units - before.units).toBeGreaterThan(requests * 3);
 		}, 120_000);
 	}
@@ -599,7 +748,7 @@ function firstDifference(expected: string, actual: string): string {
 }
 
 describe("request cache: what a reused unit depends on besides its messages", () => {
-	for (const adapter of ADAPTERS) {
+	for (const adapter of [...ADAPTERS, CODEX_ADAPTER, AZURE_ADAPTER]) {
 		it(`a tool result converts again when the call it answers is renamed or removed (${adapter.name})`, async () => {
 			// Every model of the adapter that sends tool call ids, against a call from another API whose id it renames.
 			for (const m of adapter.models) {

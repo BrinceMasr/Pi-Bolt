@@ -38,6 +38,26 @@
         byId.set(entry.id, entry);
       }
 
+      // Parent links that form a cycle (a damaged session) would keep every walk below going. The link that closes a
+      // cycle is cut as the session manager cuts it: walking up from the last entry first, the entry whose parent is
+      // already on the walk becomes a root.
+      const cycleDone = new Set();
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const onPath = new Set();
+        let current = byId.get(entries[i].id);
+        let last;
+        while (current && !cycleDone.has(current.id)) {
+          if (onPath.has(current.id)) {
+            last.parentId = null;
+            break;
+          }
+          onPath.add(current.id);
+          last = current;
+          current = current.parentId ? byId.get(current.parentId) : undefined;
+        }
+        for (const id of onPath) cycleDone.add(id);
+      }
+
       // Tool call lookup (toolCallId -> {name, arguments})
       const toolCallMap = new Map();
       for (const entry of entries) {
@@ -83,8 +103,10 @@
           });
         }
 
-        // Build parent-child relationships
+        // Build parent-child relationships. A repeated ID is placed once, from the entry byId holds: its other
+        // occurrences would add links the cycle cut above does not see.
         for (const entry of entries) {
+          if (byId.get(entry.id) !== entry) continue;
           const node = nodeMap.get(entry.id);
           if (entry.parentId === null || entry.parentId === undefined || entry.parentId === entry.id) {
             roots.push(node);
@@ -1155,7 +1177,7 @@
 
               if (rendered.resultHtmlCollapsed && rendered.resultHtmlExpanded && rendered.resultHtmlCollapsed !== rendered.resultHtmlExpanded) {
                 // Both collapsed and expanded differ - render expandable section
-                html += `<div class="tool-output expandable ansi-rendered" onclick="if(window.getSelection().toString())return;this.classList.toggle('expanded')">
+                html += `<div class="tool-output expandable ansi-rendered" onclick="if(window.getSelection().toString()||event.target.closest('a'))return;this.classList.toggle('expanded')">
                   <div class="output-preview">${rendered.resultHtmlCollapsed}</div>
                   <div class="output-full">${rendered.resultHtmlExpanded}</div>
                 </div>`;
@@ -1752,7 +1774,11 @@
           link(token) {
             const href = sanitizeMarkdownUrl(token.href);
             if (href === null) {
-              return this.parser.parseInline(token.tokens);
+              // Not a link (a local file, another scheme): its text, and where it goes as text, as the terminal shows it.
+              const label = this.parser.parseInline(token.tokens);
+              return token.text === token.href
+                ? label
+                : label + ' <span class="markdown-link-url">(' + escapeHtml(token.href) + ')</span>';
             }
             let out = '<a href="' + escapeHtml(href) + '"';
             if (token.title) {

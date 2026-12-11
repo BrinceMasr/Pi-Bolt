@@ -22,11 +22,16 @@ import {
 	type TerminalColors,
 	type TextAttributes,
 } from "@earendil-works/pi-tui";
-import chalk from "chalk";
 import { getCustomThemesDir, getThemesDir } from "../../../config.ts";
 import type { SourceInfo } from "../../../core/source-info.ts";
 import { closeWatcher, watchWithErrorHandler } from "../../../utils/fs-watch.ts";
-import { highlight, supportsLanguage } from "../../../utils/syntax-highlight.ts";
+import { loadChalk } from "../../../utils/lazy-packages.ts";
+import {
+	GrowingHighlighter,
+	getHighlightLanguageCount,
+	highlight,
+	supportsLanguage,
+} from "../../../utils/syntax-highlight.ts";
 import { stripBom } from "../../../utils/text.ts";
 import { generateSystemThemeColors, SYSTEM_THEME_NAME, terminalAppearance } from "./system-theme.ts";
 import {
@@ -64,9 +69,7 @@ export type ThemeJsonValidator = (label: string, json: unknown) => ThemeJson;
 let themeJsonValidator: ThemeJsonValidator | undefined;
 
 /**
- * Install full theme validation. Without it, documents are accepted as-is, which is what built-in
- * themes already do: validating user-authored JSON needs typebox, and a presentation that only uses
- * built-in themes should not pay ~17 MB of module graph for it.
+ * Install document validation for user-authored themes. Built-in themes use their packaged documents directly.
  */
 export function setThemeJsonValidator(validator: ThemeJsonValidator): void {
 	themeJsonValidator = validator;
@@ -76,20 +79,17 @@ export function setThemeJsonValidator(validator: ThemeJsonValidator): void {
 // Color Utilities
 // ============================================================================
 
-function resolveVarRefs(
-	value: ColorValue,
-	vars: Record<string, ColorValue>,
-	visited = new Set<string>(),
-): string | number {
+function resolveVarRefs(value: ColorValue, vars: Record<string, ColorValue>, visited?: Set<string>): string | number {
 	if (typeof value === "number" || value === "" || value.startsWith("#") || /^ok(lch|hsl)\(/i.test(value)) {
 		return value;
 	}
-	if (visited.has(value)) {
+	if (visited?.has(value)) {
 		throw new Error(`Circular variable reference detected: ${value}`);
 	}
 	if (!(value in vars)) {
 		throw new Error(`Variable reference not found: ${value}`);
 	}
+	visited ??= new Set();
 	visited.add(value);
 	return resolveVarRefs(vars[value], vars, visited);
 }
@@ -217,9 +217,10 @@ export class Theme {
 		this.sourceInfo = options.sourceInfo;
 		this.mode = mode;
 		this.dimTokens = new Set(options.dim);
-		const { fgColors: foregrounds, bgColors: backgrounds } = splitThemeColors(
-			withThemeTokenFallbacks({ ...fgColors, ...bgColors }),
-		);
+		const tokens = Object.entries(withThemeTokenFallbacks({ ...fgColors, ...bgColors })) as [
+			ThemeToken,
+			string | number,
+		][];
 		const concreteForegrounds: Color[] = [];
 		const concreteBackgrounds: Color[] = [];
 		// Returns the escape sequence for the token's own slot.
@@ -233,11 +234,16 @@ export class Theme {
 			(isBackground ? concreteBackgrounds : concreteForegrounds).push(color);
 			return isBackground ? backgroundAnsi(color, mode) : foregroundAnsi(color, mode);
 		};
-		for (const [token, value] of Object.entries(foregrounds) as [ThemeColor, string | number][]) {
-			this.fgAnsi.set(token, addToken(token, value, false));
+		// Theme.colors enumerates concrete foregrounds first, including any supplied by fallbacks.
+		for (const [token, value] of tokens) {
+			if (THEME_TOKENS[token].slot !== "background") {
+				this.fgAnsi.set(token as ThemeColor, addToken(token, value, false));
+			}
 		}
-		for (const [token, value] of Object.entries(backgrounds) as [ThemeBg, string | number][]) {
-			this.bgAnsi.set(token, addToken(token, value, true));
+		for (const [token, value] of tokens) {
+			if (THEME_TOKENS[token].slot === "background") {
+				this.bgAnsi.set(token as ThemeBg, addToken(token, value, true));
+			}
 		}
 		this.ownAppearance = options.appearance ?? detectAppearance(concreteForegrounds, concreteBackgrounds);
 	}
@@ -312,23 +318,23 @@ export class Theme {
 	}
 
 	bold(text: string): string {
-		return chalk.bold(text);
+		return loadChalk().bold(text);
 	}
 
 	italic(text: string): string {
-		return chalk.italic(text);
+		return loadChalk().italic(text);
 	}
 
 	underline(text: string): string {
-		return chalk.underline(text);
+		return loadChalk().underline(text);
 	}
 
 	inverse(text: string): string {
-		return chalk.inverse(text);
+		return loadChalk().inverse(text);
 	}
 
 	strikethrough(text: string): string {
-		return chalk.strikethrough(text);
+		return loadChalk().strikethrough(text);
 	}
 
 	/** Opening escape sequence for a foreground token. Faint tokens include SGR 2, which `\x1b[22m` closes. */
@@ -514,9 +520,9 @@ function loadThemeJson(name: string): ThemeJson {
 	return parseThemeJsonContent(name, fs.readFileSync(customThemePath, "utf-8"));
 }
 
-function splitThemeColors(colors: ResolvedThemeColorValues<string | number>): {
-	fgColors: Record<ThemeColor, string | number>;
-	bgColors: Record<ThemeBg, string | number>;
+function splitThemeColors(colors: ThemeColorValues<string | number>): {
+	fgColors: Pick<ThemeColorValues<string | number>, ThemeColor>;
+	bgColors: Pick<ThemeColorValues<string | number>, ThemeBg>;
 } {
 	const fgColors = {} as Record<ThemeColor, string | number>;
 	const bgColors = {} as Record<ThemeBg, string | number>;
@@ -532,7 +538,7 @@ function splitThemeColors(colors: ResolvedThemeColorValues<string | number>): {
 
 function createTheme(themeJson: ThemeJson, mode?: TerminalColorMode, sourcePath?: string): Theme {
 	const colorMode = mode ?? getTerminalColorMode();
-	const resolvedColors = withThemeTokenFallbacks(resolveThemeColors(themeJson.colors, themeJson.vars));
+	const resolvedColors = resolveThemeColors(themeJson.colors, themeJson.vars);
 	const { fgColors, bgColors } = splitThemeColors(resolvedColors);
 	return new Theme(fgColors, bgColors, colorMode, {
 		name: themeJson.name,
@@ -548,7 +554,7 @@ function createSystemTheme(mode?: TerminalColorMode): Theme {
 		saturation: terminalColorsPending ? 0 : 1,
 		appearanceHint: getTerminalTheme(),
 	});
-	const { fgColors, bgColors } = splitThemeColors(withThemeTokenFallbacks(generated.colors));
+	const { fgColors, bgColors } = splitThemeColors(generated.colors);
 	return new Theme(fgColors, bgColors, mode ?? getTerminalColorMode(), {
 		name: SYSTEM_THEME_NAME,
 		appearance: generated.appearance,
@@ -933,6 +939,7 @@ let cachedCliHighlightTheme: CliHighlightTheme | undefined;
 
 function buildCliHighlightTheme(t: Theme): CliHighlightTheme {
 	return {
+		default: (s: string) => t.fg("text", s),
 		keyword: (s: string) => t.fg("syntaxKeyword", s),
 		built_in: (s: string) => t.fg("syntaxType", s),
 		literal: (s: string) => t.fg("syntaxNumber", s),
@@ -977,6 +984,7 @@ const HIGHLIGHTED_CODE_MAX_LENGTH = 512 * 1024;
 const highlightedCode = new Map<string, string[]>();
 let highlightedCodeLength = 0;
 let highlightedCodeTheme: Theme | undefined;
+let highlightedCodeLanguageCount = 0;
 let lastHighlightedKey: string | undefined;
 
 function rememberHighlightedCode(key: string, lines: string[]): void {
@@ -1004,6 +1012,12 @@ function rememberHighlightedCode(key: string, lines: string[]): void {
 	}
 }
 
+// The code block being written (a reply streaming in has it grow at its end each time it is drawn), highlighted from what
+// was highlighted of it before: only its last lines are highlighted again (GrowingHighlighter). It is followed from the
+// second time code that extends the code highlighted before is asked for.
+let growingCode: { lang: string; code: string; lines: string[]; highlighter: GrowingHighlighter } | undefined;
+let lastHighlightedCode: { lang: string; code: string } | undefined;
+
 /**
  * The lines of `code` highlighted as `lang`, a language that is supported, from what is kept or highlighted now and kept.
  * Throws what highlight() throws.
@@ -1011,25 +1025,57 @@ function rememberHighlightedCode(key: string, lines: string[]): void {
 function highlightedLines(code: string, lang: string): string[] {
 	// (The theme in use, whichever instance of this module set it.)
 	const themeInUse = (globalThis as Record<symbol, Theme>)[THEME_KEY];
-	if (highlightedCodeTheme !== themeInUse) {
+	// (Grammars loaded since can highlight code embedded in another language differently.)
+	const languageCount = getHighlightLanguageCount();
+	if (highlightedCodeTheme !== themeInUse || highlightedCodeLanguageCount !== languageCount) {
 		highlightedCodeTheme = themeInUse;
+		highlightedCodeLanguageCount = languageCount;
 		highlightedCode.clear();
 		highlightedCodeLength = 0;
 		lastHighlightedKey = undefined;
+		growingCode = undefined;
+		lastHighlightedCode = undefined;
 	}
+	const growing = growingCode;
+	const extendsGrowing = growing !== undefined && growing.lang === lang && extendsCode(code, growing.code);
+	if (extendsGrowing && code.length === growing.code.length) return growing.lines.slice();
+	// The same text highlighted before (the same reply streamed again) is taken as it was, unless the block being written
+	// has final lines already: its next lines then cost less than looking the whole text up.
 	const key = `${lang}\n${code}`;
-	const known = highlightedCode.get(key);
+	const known = extendsGrowing && growing.highlighter.finalLength > 0 ? undefined : highlightedCode.get(key);
 	if (known) {
 		// (Most recent last.)
 		highlightedCode.delete(key);
 		highlightedCode.set(key, known);
 		return known.slice();
 	}
+	if (extendsGrowing) {
+		growing.lines = growing.highlighter.lines(code);
+		growing.code = code;
+		return growing.lines.slice();
+	}
+	const last = lastHighlightedCode;
+	if (last !== undefined && last.lang === lang && code.length > last.code.length && extendsCode(code, last.code)) {
+		// The code highlighted before, grown: from now on only what changes is highlighted again. The block followed
+		// before is kept with the rest.
+		if (growing !== undefined) rememberHighlightedCode(`${growing.lang}\n${growing.code}`, growing.lines);
+		const highlighter = new GrowingHighlighter(lang, getCliHighlightTheme(theme));
+		const lines = highlighter.lines(code);
+		growingCode = { lang, code, lines, highlighter };
+		lastHighlightedCode = undefined;
+		return lines.slice();
+	}
 	const lines = highlight(code, { language: lang, ignoreIllegals: true, theme: getCliHighlightTheme(theme) }).split(
 		"\n",
 	);
 	rememberHighlightedCode(key, lines);
+	lastHighlightedCode = { lang, code };
 	return lines.slice();
+}
+
+/** Whether `code` is `before` with text added at its end, or `before` itself. */
+function extendsCode(code: string, before: string): boolean {
+	return code.length >= before.length && code.startsWith(before);
 }
 
 /**
@@ -1048,7 +1094,42 @@ export function highlightCode(code: string, lang?: string): string[] {
 	try {
 		return highlightedLines(code, validLang);
 	} catch {
-		return code.split("\n");
+		return code.split("\n").map((line) => theme.fg("mdCodeBlock", line));
+	}
+}
+
+/**
+ * Highlights code for one owner, such as a tool row, and reuses the last result while the code, the language, the
+ * theme and the registered grammars stay the same. Each owner keeps its own highlighter, so cached results live as long
+ * as the code they show instead of in a process-wide cache.
+ */
+export class CodeHighlighter {
+	private last?: {
+		code: string;
+		lang: string | undefined;
+		theme: Theme | undefined;
+		languageCount: number;
+		lines: readonly string[];
+	};
+
+	/** Like {@link highlightCode}. The result is shared with later calls, so callers must not modify it. */
+	highlight(code: string, lang: string | undefined): readonly string[] {
+		// Renderers cannot tell a theme change from any other redraw, so the highlighter checks what its result depends on.
+		const currentTheme = getThemeInstance();
+		const languageCount = getHighlightLanguageCount();
+		const last = this.last;
+		if (
+			last?.code === code &&
+			last.lang === lang &&
+			last.theme === currentTheme &&
+			last.languageCount === languageCount
+		) {
+			return last.lines;
+		}
+		const lines = highlightCode(code, lang);
+		// (The count after highlighting: highlighting can load the grammar it needs.)
+		this.last = { code, lang, theme: currentTheme, languageCount: getHighlightLanguageCount(), lines };
+		return lines;
 	}
 }
 
@@ -1073,6 +1154,10 @@ export function getLanguageFromPath(filePath: string): string | undefined {
 		java: "java",
 		kt: "kotlin",
 		swift: "swift",
+		dart: "dart",
+		groovy: "groovy",
+		gradle: "groovy",
+		nix: "nix",
 		c: "c",
 		h: "c",
 		cpp: "cpp",
@@ -1156,21 +1241,7 @@ export function getMarkdownTheme(): MarkdownTheme {
 		italic: (text: string) => theme.italic(text),
 		underline: (text: string) => theme.underline(text),
 		strikethrough: (text: string) => theme.strikethrough(text),
-		highlightCode: (code: string, lang?: string): string[] => {
-			// Validate language before highlighting to avoid stderr spam from cli-highlight
-			const validLang = lang && supportsLanguage(lang) ? lang : undefined;
-			// Skip highlighting when no valid language is specified. cli-highlight's
-			// auto-detection is unreliable and can misidentify prose as AppleScript,
-			// LiveCodeServer, etc., coloring random English words as keywords.
-			if (!validLang) {
-				return code.split("\n").map((line) => theme.fg("mdCodeBlock", line));
-			}
-			try {
-				return highlightedLines(code, validLang);
-			} catch {
-				return code.split("\n").map((line) => theme.fg("mdCodeBlock", line));
-			}
-		},
+		highlightCode,
 	};
 }
 

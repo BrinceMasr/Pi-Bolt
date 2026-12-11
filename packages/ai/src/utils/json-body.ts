@@ -14,10 +14,12 @@
  * The array, not the request body, carries the toJSON: SDKs copy the body (`{ ...params }`, `const { betas, ...body } =
  * params`) before they serialize it, and those copies keep the array but not a property that is not enumerable.
  *
- * Strings are cached by value. Serializations in the same task (one request body, read synchronously) make one
- * generation; a string that the latest generation did not use is kept for one more, then dropped. So the cache holds
- * about one request's long strings, and two conversations that take turns still reuse theirs.
+ * Strings are cached by value within their session, and closing a session releases its escaped text. A session's
+ * serializations in the same task (one request body, read synchronously) make one generation of that session; a string
+ * that its latest generation did not use is kept for one more, then dropped. So the cache holds about one request's long
+ * strings per session, for the last few sessions, and conversations that take turns still reuse theirs.
  */
+import { registerSessionResourceCleanup } from "../session-resources.ts";
 
 const { rawJSON, isRawJSON } = JSON as unknown as {
 	rawJSON?: (text: string) => unknown;
@@ -27,27 +29,68 @@ const { rawJSON, isRawJSON } = JSON as unknown as {
 /** Shorter strings are cheap to escape again; caching them would cost more in entries than it saves. */
 const MIN_CACHED_LENGTH = 1024;
 
-let current = new Map<string, unknown>();
-let previous = new Map<string, unknown>();
-let generationOpen = false;
-
-function startGeneration(): void {
-	if (generationOpen) return;
-	generationOpen = true;
-	previous = current;
-	current = new Map();
-	queueMicrotask(() => {
-		generationOpen = false;
-	});
+/** One session's escaped strings: those its latest generation used, and those of the generation before. */
+interface SessionStrings {
+	current: Map<string, unknown>;
+	previous: Map<string, unknown> | undefined;
+	/** A generation of this session started in the current task. */
+	open: boolean;
 }
 
-function cachedString(value: string, toRaw: (text: string) => unknown): unknown {
-	let raw = current.get(value);
-	if (raw === undefined) {
-		raw = previous.get(value) ?? toRaw(JSON.stringify(value));
-		current.set(value, raw);
+/** Sessions whose strings are kept, least recently used first. */
+const MAX_SESSIONS = 4;
+const sessions = new Map<string | undefined, SessionStrings>();
+const sessionOf = new WeakMap<unknown[], string>();
+
+registerSessionResourceCleanup((sessionId, retainedStrings) => {
+	if (sessionId === undefined) {
+		sessions.clear();
+		return;
 	}
-	return raw;
+	const strings = sessions.get(sessionId);
+	sessions.delete(sessionId);
+	if (!retainedStrings || !strings) return;
+	const kept = new Map<string, unknown>();
+	for (const text of retainedStrings()) {
+		if (text.length < MIN_CACHED_LENGTH) continue;
+		const raw = strings.current.get(text) ?? strings.previous?.get(text);
+		if (raw !== undefined) kept.set(text, raw);
+	}
+	if (kept.size) sessions.set(sessionId, { current: kept, previous: undefined, open: false });
+}, "request-cache");
+
+/** The session's strings, with a generation of it started unless one already started in this task. */
+function sessionStrings(sessionId: string | undefined): SessionStrings {
+	let strings = sessions.get(sessionId);
+	if (strings) {
+		sessions.delete(sessionId);
+	} else {
+		strings = { current: new Map(), previous: undefined, open: false };
+		if (sessions.size >= MAX_SESSIONS) sessions.delete(sessions.keys().next().value);
+	}
+	sessions.set(sessionId, strings);
+	if (!strings.open) {
+		const started = strings;
+		started.open = true;
+		started.previous = started.current;
+		started.current = new Map();
+		queueMicrotask(() => {
+			started.open = false;
+		});
+	}
+	return strings;
+}
+
+function stringEncoder(sessionId: string | undefined, toRaw: (text: string) => unknown): (value: string) => unknown {
+	const { current: values, previous: last } = sessionStrings(sessionId);
+	return (value) => {
+		let raw = values.get(value);
+		if (raw === undefined) {
+			raw = last?.get(value) ?? toRaw(JSON.stringify(value));
+			values.set(value, raw);
+		}
+		return raw;
+	};
 }
 
 /**
@@ -55,9 +98,9 @@ function cachedString(value: string, toRaw: (text: string) => unknown): unknown 
  * objects are copied; anything JSON.stringify treats specially (toJSON, boxed primitives, class instances) is left as
  * it is, as is a cycle (JSON.stringify then throws for it as before).
  */
-function substitute(value: unknown, toRaw: (text: string) => unknown, ancestors: Set<object>): unknown {
+function substitute(value: unknown, encode: (text: string) => unknown, ancestors: Set<object>): unknown {
 	if (typeof value === "string") {
-		return value.length >= MIN_CACHED_LENGTH ? cachedString(value, toRaw) : value;
+		return value.length >= MIN_CACHED_LENGTH ? encode(value) : value;
 	}
 	// A raw JSON value already in the messages is a frozen null-prototype object: copied, it would become an ordinary one.
 	if (value === null || typeof value !== "object" || ancestors.has(value) || isRawJSON?.(value)) {
@@ -66,7 +109,7 @@ function substitute(value: unknown, toRaw: (text: string) => unknown, ancestors:
 	if (Array.isArray(value)) {
 		return typeof (value as { toJSON?: unknown }).toJSON === "function"
 			? value
-			: substituteItems(value, toRaw, ancestors);
+			: substituteItems(value, encode, ancestors);
 	}
 	const proto = Object.getPrototypeOf(value);
 	if ((proto !== Object.prototype && proto !== null) || typeof (value as { toJSON?: unknown }).toJSON === "function") {
@@ -79,7 +122,7 @@ function substitute(value: unknown, toRaw: (text: string) => unknown, ancestors:
 	ancestors.add(value);
 	const out: Record<string, unknown> = {};
 	for (const key of keys) {
-		out[key] = substitute(record[key], toRaw, ancestors);
+		out[key] = substitute(record[key], encode, ancestors);
 	}
 	ancestors.delete(value);
 	return out;
@@ -87,13 +130,13 @@ function substitute(value: unknown, toRaw: (text: string) => unknown, ancestors:
 
 function substituteItems(
 	items: readonly unknown[],
-	toRaw: (text: string) => unknown,
+	encode: (text: string) => unknown,
 	ancestors: Set<object>,
 ): unknown[] {
 	ancestors.add(items);
 	const out = new Array<unknown>(items.length);
 	for (let i = 0; i < items.length; i++) {
-		out[i] = substitute(items[i], toRaw, ancestors);
+		out[i] = substitute(items[i], encode, ancestors);
 	}
 	ancestors.delete(items);
 	return out;
@@ -106,8 +149,7 @@ function substituteItems(
 export function cachedArrayToJSON(this: unknown[]): unknown {
 	try {
 		if (!rawJSON) return this;
-		startGeneration();
-		return substituteItems(this, rawJSON, new Set());
+		return substituteItems(this, stringEncoder(sessionOf.get(this), rawJSON), new Set());
 	} catch {
 		// JSON.stringify serializes what toJSON returns without calling it again: the array as it is.
 		return this;
@@ -119,24 +161,25 @@ export function cachedArrayToJSON(this: unknown[]): unknown {
  * by defining a non-enumerable toJSON on the array. Does nothing to anything but an extensible plain array without a
  * toJSON (an onPayload hook may return a frozen one). Never throws.
  */
-export function cacheJsonSerialization(items: unknown): void {
-	if (
-		!rawJSON ||
-		!isRawJSON ||
-		!Array.isArray(items) ||
-		Object.getPrototypeOf(items) !== Array.prototype ||
-		!Object.isExtensible(items) ||
-		Object.hasOwn(items, "toJSON")
-	) {
+export function cacheJsonSerialization(items: unknown, sessionId?: string): void {
+	if (!rawJSON || !isRawJSON || !Array.isArray(items) || Object.getPrototypeOf(items) !== Array.prototype) {
 		return;
 	}
 	try {
-		Object.defineProperty(items, "toJSON", {
-			value: cachedArrayToJSON,
-			configurable: true,
-			writable: true,
-			enumerable: false,
-		});
+		const descriptor = Object.getOwnPropertyDescriptor(items, "toJSON");
+		if (descriptor) {
+			if (descriptor.value !== cachedArrayToJSON) return;
+		} else {
+			if (!Object.isExtensible(items)) return;
+			Object.defineProperty(items, "toJSON", {
+				value: cachedArrayToJSON,
+				configurable: true,
+				writable: true,
+				enumerable: false,
+			});
+		}
+		if (sessionId === undefined) sessionOf.delete(items);
+		else sessionOf.set(items, sessionId);
 	} catch {
 		// Not cached; serialized as before.
 	}

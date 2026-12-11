@@ -14,9 +14,11 @@ import {
 	sanitizeTerminalText,
 	startsWithText,
 	Text,
+	type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
 import type { MarkdownTransformer } from "../../../core/extensions/types.ts";
 import { getMarkdownTheme, theme } from "../theme/theme.ts";
+import { freshCopy } from "./fresh-copy.ts";
 import { createMarkdownTransform } from "./markdown-transform.ts";
 
 const OSC133_ZONE_START = "\x1b]133;A\x07";
@@ -143,7 +145,8 @@ type ContentPart =
  * Component that renders a complete assistant message
  */
 export class AssistantMessageComponent extends Container {
-	private contentContainer: Container;
+	/** The text, thinking and error rows (buildContent()); `contentContainer` for extensions. */
+	private content: Container;
 	private hideThinkingBlock: boolean;
 	private markdownTheme: MarkdownTheme;
 	private hiddenThinkingLabel: string;
@@ -152,11 +155,18 @@ export class AssistantMessageComponent extends Container {
 	private lastMessage?: AssistantMessage;
 	private hasToolCalls = false;
 	private isStreaming = false;
+	private messageId?: string;
+	private timestamp?: string;
 	private contentIsStale = false;
-	private thinkingVisibilityOverrides = new Map<number, boolean>();
+	/** Thinking runs a click showed (false) or hid (true), by run index; made on first use (thinkingVisibilityOverrides). */
+	private visibilityOverrides?: Map<number, boolean>;
+	/**
+	 * An extension assigned `contentContainer` or `thinkingVisibilityOverrides` (#339): compact() would mount a container of
+	 * its own, and the copy that replaces a compacted message holds a copy of the Map.
+	 */
+	private fieldsAssigned = false;
 	/** The children's lines with the prompt markers added, and the lines they were added to. */
-	private markedFrom?: string[];
-	private markedLines: string[] = [];
+	private markedShared?: { from: string[]; lines: string[] };
 	/** renderLive()'s lines: the children's live lines with the prompt markers added, and what they were made from. */
 	private markedLive?: { from: LiveLines; revision: number; length: number; lines: LiveLineArray };
 	/**
@@ -172,6 +182,13 @@ export class AssistantMessageComponent extends Container {
 	private built?: { key: string; theme: unknown };
 	/** The text and thinking blocks of the message, by index (BlockText). */
 	private blockTexts: Array<BlockText | undefined> = [];
+	/**
+	 * What renderLive() and renderShared() returned last, at which width, and whether nothing that changes the lines happened
+	 * since (`current`): what compact() keeps.
+	 */
+	private lastRendered?: { width: number; live?: LiveLines; shared?: string[]; current: boolean };
+	/** The lines compact() kept, without the components they were rendered from: what a render at `width` returns. */
+	private compacted?: { width: number; live: LiveLines; shared?: string[] };
 
 	constructor(
 		message?: AssistantMessage,
@@ -180,6 +197,8 @@ export class AssistantMessageComponent extends Container {
 		hiddenThinkingLabel = "Thinking...",
 		outputPad = 1,
 		markdownTransformers: readonly MarkdownTransformer[] = [],
+		messageId?: string,
+		timestamp?: string,
 	) {
 		super();
 
@@ -188,17 +207,63 @@ export class AssistantMessageComponent extends Container {
 		this.hiddenThinkingLabel = hiddenThinkingLabel;
 		this.outputPad = outputPad;
 		this.markdownTransformers = markdownTransformers;
+		this.messageId = messageId;
+		this.timestamp = timestamp;
 
 		// Container for text/thinking content
-		this.contentContainer = new Container();
-		this.addChild(this.contentContainer);
+		this.content = new Container();
+		this.addChild(this.content);
 
 		if (message) {
 			this.updateContent(message);
 		}
 	}
 
+	/**
+	 * The container of the text, thinking and error rows, as of the last updateContent(), as upstream Pi builds it there:
+	 * built now if a streamed update left it for the next render, and made again if compact() let go of it. For extensions
+	 * that read or restyle the rows (#339).
+	 */
+	get contentContainer(): Container {
+		this.thaw();
+		if (this.contentIsStale && this.lastMessage) this.buildContent(this.lastMessage);
+		return this.content;
+	}
+
+	/**
+	 * As upstream, which mounts its container once and fills whatever the field holds: the next updates fill `container`,
+	 * and the message keeps drawing the container mounted at construction, with what it held last.
+	 */
+	set contentContainer(container: Container) {
+		// (Upstream filled the mounted container at the last update: so does this, first.)
+		this.thaw();
+		if (this.contentIsStale && this.lastMessage) this.buildContent(this.lastMessage);
+		this.fieldsAssigned = true;
+		this.content = container;
+		// The next build makes its components into `container`, as upstream's updateContent() does: the streaming shortcut
+		// would only give new text to the components in the mounted container, and those stay there.
+		this.built = undefined;
+		this.markdownBlocks = [];
+	}
+
+	/**
+	 * Whether a thinking run is hidden (true) or shown (false), by run index, where a click (or an extension) overrode the
+	 * setting; updateContent() draws it. For extensions that open and close thinking runs (#339).
+	 */
+	get thinkingVisibilityOverrides(): Map<number, boolean> {
+		this.visibilityOverrides ??= new Map();
+		return this.visibilityOverrides;
+	}
+
+	/** As upstream: the next updates draw from `overrides`, and the setting clears it. */
+	set thinkingVisibilityOverrides(overrides: Map<number, boolean>) {
+		this.thaw();
+		this.fieldsAssigned = true;
+		this.visibilityOverrides = overrides;
+	}
+
 	override invalidate(): void {
+		this.compacted = undefined;
 		super.invalidate();
 		this.built = undefined;
 		if (this.lastMessage) {
@@ -222,7 +287,7 @@ export class AssistantMessageComponent extends Container {
 	setHideThinkingBlock(hide: boolean): void {
 		this.built = undefined;
 		this.hideThinkingBlock = hide;
-		this.thinkingVisibilityOverrides.clear();
+		this.visibilityOverrides?.clear();
 		if (this.lastMessage) {
 			this.updateContent(this.lastMessage);
 		}
@@ -245,20 +310,30 @@ export class AssistantMessageComponent extends Container {
 	}
 
 	override renderShared(width: number): string[] {
+		const compacted = this.compacted;
+		if (compacted !== undefined) {
+			if (compacted.width === width) {
+				this.noteRendered();
+				compacted.shared ??= compacted.live.lines.slice();
+				return compacted.shared;
+			}
+			this.thaw();
+		}
 		if (this.contentIsStale && this.lastMessage) this.buildContent(this.lastMessage);
 		const lines = super.renderShared(width);
 		if (this.hasToolCalls || lines.length === 0) {
+			this.noteLines(width, undefined, lines);
 			return lines;
 		}
 		// The marked lines are kept with the lines they were made from: same lines, same array (renderShared()).
-		if (lines !== this.markedFrom) {
+		if (lines !== this.markedShared?.from) {
 			const marked = lines.slice();
 			marked[0] = OSC133_ZONE_START + marked[0];
 			marked[marked.length - 1] = OSC133_ZONE_END + OSC133_ZONE_FINAL + marked[marked.length - 1];
-			this.markedFrom = lines;
-			this.markedLines = marked;
+			this.markedShared = { from: lines, lines: marked };
 		}
-		return this.markedLines;
+		this.noteLines(width, undefined, this.markedShared.lines);
+		return this.markedShared.lines;
 	}
 
 	/**
@@ -266,17 +341,29 @@ export class AssistantMessageComponent extends Container {
 	 * changed from the first line the children's lines changed from (and the line that was last before).
 	 */
 	renderLive(width: number): LiveLines {
+		const compacted = this.compacted;
+		if (compacted !== undefined) {
+			if (compacted.width === width) {
+				this.noteRendered();
+				return compacted.live;
+			}
+			this.thaw();
+		}
 		if (this.contentIsStale && this.lastMessage) this.buildContent(this.lastMessage);
 		const children = this.renderLiveChildren(width);
 		const count = children.lines.length;
 		if (this.hasToolCalls || count === 0) {
+			this.noteLines(width, children, undefined);
 			return children;
 		}
 		let marked = this.markedLive;
 		let start = 0;
 		if (marked?.from === children) {
 			const changed = children.changedSince(marked.revision);
-			if (changed === Number.POSITIVE_INFINITY) return marked.lines;
+			if (changed === Number.POSITIVE_INFINITY) {
+				this.noteLines(width, marked.lines, undefined);
+				return marked.lines;
+			}
 			// (The line that was last loses its end marker, and the line now last gets it.)
 			start = Math.min(changed, marked.length - 1, count - 1);
 		} else {
@@ -293,10 +380,104 @@ export class AssistantMessageComponent extends Container {
 		}
 		marked.revision = children.revision;
 		marked.length = count;
+		this.noteLines(width, marked.lines, undefined);
 		return marked.lines;
 	}
 
+	/** Records what a render returned (lastRendered): the lines of the same render, or of one after a change. */
+	private noteLines(width: number, live: LiveLines | undefined, shared: string[] | undefined): void {
+		const last = this.lastRendered;
+		if (last?.current && last.width === width) {
+			if (live !== undefined) last.live = live;
+			if (shared !== undefined) last.shared = shared;
+		} else {
+			this.lastRendered = { width, live, shared, current: true };
+		}
+	}
+
+	/**
+	 * For a settled message (not streaming in), rendered since it last changed: keeps the lines it rendered last and lets go of
+	 * the components it rendered them from (its Markdown components and what they keep), which in a long transcript are most
+	 * of the memory the transcript takes. A render at the same width returns those lines, the same arrays; anything that
+	 * would change them (another width, invalidate(), the setters, updateContent(), a click) makes the components again first
+	 * (thaw()), from the message and the settings kept. Returns whether it compacted.
+	 */
+	compact(): boolean {
+		const last = this.lastRendered;
+		if (
+			this.compacted !== undefined ||
+			this.isStreaming ||
+			this.contentIsStale ||
+			this.fieldsAssigned ||
+			this.lastMessage === undefined ||
+			last?.live === undefined ||
+			!last.current
+		) {
+			return false;
+		}
+		this.compacted = { width: last.width, live: last.live, shared: last.shared };
+		this.lastRendered = undefined;
+		this.content = new Container();
+		this.clear();
+		this.addChild(this.content);
+		this.forgetRendered();
+		this.markdownBlocks = [];
+		this.blockTexts = [];
+		this.markedShared = undefined;
+		this.markedLive = undefined;
+		this.built = undefined;
+		return true;
+	}
+
+	/** Whether compact() let go of the components (for tests). */
+	isCompacted(): boolean {
+		return this.compacted !== undefined;
+	}
+
+	/**
+	 * After compact(): a copy to put in this message's place (freshCopy()), with a content container of its own and its lines
+	 * in arrays of its own (the containers it is in take them as changed once, and join them again).
+	 */
+	compactedCopy(): AssistantMessageComponent {
+		// The theme belongs to the caller. Spreading it would snapshot its live code-block shading getter.
+		const copy = freshCopy(this, this.markdownTheme);
+		const compacted = this.compacted;
+		if (compacted !== undefined) {
+			const live = new LiveLineArray();
+			live.edit(0);
+			for (const line of compacted.live.lines) live.lines.push(line);
+			copy.compacted = { width: compacted.width, live };
+		}
+		copy.content = new Container();
+		copy.clear();
+		copy.addChild(copy.content);
+		copy.forgetRendered();
+		return copy;
+	}
+
+	/**
+	 * Makes again the components compact() let go of; the containers this is in render it again. Through updateContent(),
+	 * which extensions patch to change the rows (#339): the rows made again are what they made.
+	 */
+	private thaw(): void {
+		if (this.compacted === undefined) return;
+		this.compacted = undefined;
+		if (this.lastMessage) this.updateContent(this.lastMessage, this.isStreaming);
+		reportRenderChange(this);
+	}
+
+	override handleMouse(event: TuiMouseEvent): ReturnType<Container["handleMouse"]> {
+		if (this.compacted !== undefined) {
+			// Only a left click does anything here (on a thinking block: its MouseRegion); any other event finds no handler.
+			if (event.type !== "click" || event.button !== "left") return undefined;
+			this.thaw();
+		}
+		return super.handleMouse(event);
+	}
+
 	updateContent(message: AssistantMessage, isStreaming = this.isStreaming): void {
+		this.compacted = undefined;
+		if (this.lastRendered !== undefined) this.lastRendered.current = false;
 		this.lastMessage = message;
 		this.isStreaming = isStreaming;
 		this.followTexts(message);
@@ -362,34 +543,37 @@ export class AssistantMessageComponent extends Container {
 		const content = message.content;
 		// Each text and thinking block trimmed (BlockText).
 		this.followTexts(message);
-		const trimmedTexts: Array<TrimmedText | undefined> = [];
-		let hasVisibleContent = false;
-		for (let i = 0; i < content.length; i++) {
-			const trimmed = this.blockTexts[i]?.trim();
-			trimmedTexts.push(trimmed);
-			if (trimmed?.visible) hasVisibleContent = true;
-		}
 
-		if (hasVisibleContent) {
-			parts.push({ kind: "spacer" });
-		}
+		// Spacers are added lazily, right before the next visible content block. This puts a blank
+		// line before the first visible block and after each visible thinking run that is followed
+		// by more visible content, while hidden thinking runs without a label contribute nothing.
+		let needsSpacer = true;
+		const addVisiblePart = (part: ContentPart) => {
+			if (needsSpacer) {
+				parts.push({ kind: "spacer" });
+				needsSpacer = false;
+			}
+			parts.push(part);
+		};
 
 		// Render content in order
 		let thinkingRunIndex = 0;
+		let hasToolCalls = false;
 		for (let i = 0; i < content.length; i++) {
 			const block = content[i];
-			const trimmed = trimmedTexts[i];
-			if (block.type === "text" && trimmed?.visible) {
+			if (block.type === "text") {
+				const trimmed = this.blockTexts[i]?.trim();
+				if (!trimmed?.visible) continue;
 				// Assistant text messages with no background - trim the text
 				// Set paddingY=0 to avoid extra spacing before tool executions
-				parts.push({ kind: "text", text: trimmed.trimmed });
+				addVisiblePart({ kind: "text", text: trimmed.trimmed });
 			} else if (block.type === "thinking") {
 				const thinkingBlocks: string[] = [];
 				for (; i < content.length; i++) {
 					if (content[i].type !== "thinking") {
 						break;
 					}
-					const thinking = trimmedTexts[i];
+					const thinking = this.blockTexts[i]?.trim();
 					if (thinking?.visible) {
 						thinkingBlocks.push(thinking.trimmed);
 					}
@@ -400,28 +584,26 @@ export class AssistantMessageComponent extends Container {
 					continue;
 				}
 
-				// Add spacing only when another visible assistant content block follows.
-				// This avoids a superfluous blank line before separately-rendered tool execution blocks.
-				let hasVisibleContentAfter = false;
-				for (let after = i + 1; after < content.length && !hasVisibleContentAfter; after++) {
-					hasVisibleContentAfter = trimmedTexts[after]?.visible === true;
-				}
-
 				const runIndex = thinkingRunIndex++;
-				const hidden = this.thinkingVisibilityOverrides.get(runIndex) ?? this.hideThinkingBlock;
+				const hidden = this.visibilityOverrides?.get(runIndex) ?? this.hideThinkingBlock;
+				// A hidden run with an empty label renders nothing, including no spacing.
+				if (hidden && !this.hiddenThinkingLabel.trim()) {
+					continue;
+				}
 				// (One block's text as it is: the same text as joined, and the strings it was trimmed to, see BlockText.)
 				const text = hidden ? "" : thinkingBlocks.length === 1 ? thinkingBlocks[0] : thinkingBlocks.join("\n\n");
-				parts.push({ kind: "thinking", runIndex, hidden, text });
-				if (hasVisibleContentAfter) {
-					parts.push({ kind: "spacer" });
-				}
+				addVisiblePart({ kind: "thinking", runIndex, hidden, text });
+				// Add spacing only when another visible assistant content block follows.
+				// This avoids a superfluous blank line before separately-rendered tool execution blocks.
+				needsSpacer = true;
+			} else if (block.type === "toolCall") {
+				hasToolCalls = true;
 			}
 		}
 
 		// Check if incomplete/failed - show after partial content.
 		// For aborted/error tool calls, tool execution components show the error.
 		// Length stops can happen before a tool call is complete, so surface them here too.
-		const hasToolCalls = message.content.some((c) => c.type === "toolCall");
 		parts.push({ kind: "toolCalls", present: hasToolCalls });
 		if (message.stopReason === "length") {
 			parts.push({ kind: "spacer" });
@@ -459,6 +641,8 @@ export class AssistantMessageComponent extends Container {
 	}
 
 	private buildContent(message: AssistantMessage): void {
+		this.compacted = undefined;
+		if (this.lastRendered !== undefined) this.lastRendered.current = false;
 		this.contentIsStale = false;
 		const parts = this.planContent(message);
 		const key = this.planKey(parts);
@@ -482,21 +666,27 @@ export class AssistantMessageComponent extends Container {
 		const previousBlocks = this.markdownBlocks;
 		this.markdownBlocks = [];
 		// Clear content container
-		this.contentContainer.clear();
+		this.content.clear();
 
 		for (const part of parts) {
 			if (part.kind === "spacer") {
-				this.contentContainer.addChild(new Spacer(1));
+				this.content.addChild(new Spacer(1));
 			} else if (part.kind === "text") {
 				const text = part.text;
-				this.contentContainer.addChild(
+				this.content.addChild(
 					this.markdownFor(
 						"text",
 						text,
 						previousBlocks,
 						() =>
 							new Markdown(text, this.outputPad, 0, this.markdownTheme, undefined, {
-								transform: createMarkdownTransform("assistant", this.isStreaming, this.markdownTransformers),
+								transform: createMarkdownTransform(
+									"assistant",
+									() => this.isStreaming,
+									this.markdownTransformers,
+									this.messageId,
+									this.timestamp,
+								),
 								complete: !this.isStreaming,
 							}),
 					),
@@ -522,14 +712,16 @@ export class AssistantMessageComponent extends Container {
 									{
 										transform: createMarkdownTransform(
 											"assistant-thinking",
-											this.isStreaming,
+											() => this.isStreaming,
 											this.markdownTransformers,
+											this.messageId,
+											this.timestamp,
 										),
 										complete: !this.isStreaming,
 									},
 								),
 						);
-				this.contentContainer.addChild(
+				this.content.addChild(
 					new MouseRegion(thinkingComponent, (event) => {
 						if (event.type !== "click" || event.button !== "left") return undefined;
 						this.thinkingVisibilityOverrides.set(runIndex, !hidden);
@@ -541,9 +733,7 @@ export class AssistantMessageComponent extends Container {
 				this.hasToolCalls = part.present;
 			} else {
 				// (An error's text can come from the provider's response: escape sequences in it would act on the terminal.)
-				this.contentContainer.addChild(
-					new Text(theme.fg("error", sanitizeTerminalText(part.text)), this.outputPad, 0),
-				);
+				this.content.addChild(new Text(theme.fg("error", sanitizeTerminalText(part.text)), this.outputPad, 0));
 			}
 		}
 	}

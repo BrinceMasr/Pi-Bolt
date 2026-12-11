@@ -76,10 +76,10 @@ with them (`scripts\train-heap.ps1 -Plugins plugins\opensec\plugins.ts`), then r
 ## pi-bolt compile
 
 ```bash
-pi-bolt compile                             # the extensions installed here
+pi-bolt compile                             # the extensions installed here (what compile.json records, after a compile)
 pi-bolt compile --list                      # which those are, by name: nothing is downloaded or built
 pi-bolt compile --only pdf-reader,preset    # only these
-pi-bolt compile --exclude big-bundle        # all but these, and those excluded before, on later compiles and updates too
+pi-bolt compile --exclude big-bundle        # all but these, and those excluded before, on later compiles too
 pi-bolt compile --include big-bundle        # this one again, excluded before
 pi-bolt compile --no-exclude                # all, those excluded before too
 pi-bolt compile --status                    # what is compiled in
@@ -95,8 +95,7 @@ It needs no checkout of this repository and no tools.
 from GitHub, checks them against the release's signed `SHA256SUMS` as the installer does, and keeps them in `~/.pi-bolt/cache`
 with the `SHA256SUMS` and its signature. Later compiles of that version, `--out` ones included, check the cached files against
 the cached signed checksums again and need no network. A download that gets nothing for 20 seconds is given up, and the error
-names the URL. Offline from the start, give the two files with `--kit` and `--runtime`. `pi-bolt update` downloads the new
-release's two files when it compiles the extensions into it.
+names the URL. Offline from the start, give the two files with `--kit` and `--runtime`.
 
 **Time.** About 20 seconds on a fast machine for the default build, and about 40 seconds for a JIT build, plus the first
 download. It says what it is doing as it goes (checking the release, downloading, unpacking, finding the extensions, bundling,
@@ -106,17 +105,18 @@ compiling ahead of time) and how long the whole compile took.
 compiled in: what is compiled in is for every project, and Pi loads a project's extensions only in a trusted project. They load
 from their files as before. `pi-bolt compile` lists the ones of the folder it runs in, with that reason.
 
-**`--exclude`** leaves out the extensions it names, and compile.json records them: later compiles without `--only`, and
-`pi-bolt update`, leave them out too. A later `--exclude` adds to the recorded ones, `--include` takes one back, and
-`--no-exclude` compiles them all in again (with `--exclude`, only those it names are left out).
+**`--exclude`** leaves out the extensions it names, and compile.json records them: later compiles without `--only` leave them
+out too. A later `--exclude` adds to the recorded ones, `--include` takes one back, and `--no-exclude` compiles them all in again
+(with `--exclude`, only those it names are left out). `pi-bolt compile` without options compiles what compile.json records:
+the last compile's `--only`, exclusions and `--no-packages`.
 
 A compile works in a folder `.compile-*` beside the installation (beside the `--out` folder with `--out`), removed when it ends.
 One left by a compile that was killed is removed by the next one. A failed build leaves all the compiler printed in
 `compile.log` there (`<folder>.compile.log` beside an `--out` folder); the next successful compile removes it.
 
 The new executable takes the place of the installed one, and the one it replaces is kept: `pi-bolt update --rollback` puts it
-back. `pi-bolt update` compiles the same extensions into each release it installs; when that fails, the release is installed
-without them, and the update says so.
+back. `pi-bolt update` (and the installer) installs the release's build and compiles nothing: the extensions load from their
+files, the update says so, and compile.json is kept, so `pi-bolt compile` compiles the same extensions into the new build.
 
 An extension compiled in stands in for its installed copy while that copy is unchanged. Pi finds, orders and turns extensions on
 and off as always, and uses the compiled one instead of loading the files. "Unchanged" is by the files it was compiled from: each
@@ -142,8 +142,8 @@ are each left out, with a line that names it and says why, and load from their f
 again at each compile, not recorded.
 
 `pi-bolt compile --status` and `pi-bolt doctor` say which extensions are compiled in, which changed since and load from their
-files, and when the build has none of the extensions compile.json records: the installer, run again, or a switch to or from the
-JIT build installs the release's executable. Run `pi-bolt compile` to compile them in again.
+files, and when the build has none of the extensions compile.json records: an update, the installer run again, or a switch to or
+from the JIT build installs the release's executable. Run `pi-bolt compile` to compile them in again.
 
 One difference remains: a compiled-in extension's modules are loaded once per process. Pi loads an extension from its files
 again at `/reload`, with fresh module state; compiled in, `/reload` calls its factory again with the module state it had (a
@@ -335,6 +335,39 @@ scripts/train-profile.sh --plugins my-plugins/plugins.ts --out profiles/my-plugi
 scripts/build-pi.sh --plugins my-plugins/plugins.ts --profile profiles/my-plugins --out out/pi-bolt-plugins
 ```
 
+## Pi's packages in an extension's modules
+
+Pi gives an extension its own modules by the names above, wherever a copy of the package is installed. Which modules get them:
+
+- **Pi's own packages** (`@earendil-works/pi-coding-agent`, `pi-ai`, `pi-agent-core`, `pi-tui`, and their former
+  `@mariozechner/` names): every module of the extension and of the libraries it uses gets Pi's. That covers the
+  TypeScript jiti compiles and the JavaScript the runtime loads as it is (an ES module of a `"type": "module"` package, a
+  `.mjs`, a `.cjs`, a required CommonJS file), in `node_modules` or not, with `import`, `import()` and `require()`. A copy
+  npm or bun installed beside the extension is not loaded.
+- **Their subpaths:** Pi gives the ones its own modules are: `@earendil-works/pi-ai/compat`, `/models`, `/oauth`,
+  `/providers/all`, `/session-resources`, `/bun-oauth` and `/bedrock-provider`, and
+  `@earendil-works/pi-coding-agent/pi-ai-extension-view`. Any other subpath (`@earendil-works/pi-ai/providers/<name>`,
+  `/api/<name>`, `/utils/<name>`, `/lazy-oauth`, `/lazy-bedrock-provider`, `@earendil-works/pi-coding-agent/rpc-entry`) comes
+  from the copy installed beside the module, and fails to load where there is none. Its module is then not Pi's, and the
+  modules it imports from its own package are not Pi's either.
+- **`typebox` and `@sinclair/typebox`** are packages of their own, which a library may need in another version. A module jiti
+  compiles gets Pi's. JavaScript the runtime loads as it is gets the copy installed beside it, when there is one, and Pi's when
+  there is none.
+- **With an extension compiled in** (`pi-bolt compile`), the runtime gives every module Pi's `typebox` and
+  `@sinclair/typebox` as well, from the moment that extension loads. The modules a compiled-in extension loads from disk as it
+  runs need them, and the runtime has one set of names for the whole process. A library of an extension loaded from its files
+  that needs its own version of `typebox` then gets Pi's.
+
+What this means for code in an extension or a library it uses:
+
+- `require.resolve()` of one of Pi's names returns the name itself, as Pi's module has no file. `import.meta.resolve()` still
+  returns the copy installed beside the module, or fails where there is none. Neither finds Pi's own folder.
+- A module built against another version of Pi gets the version of Pi that runs it. An export that version does not have is
+  `undefined` in a module jiti loads, and fails the import (`Export named '...' not found`) in a module the runtime links.
+  Unless the extension catches that error, it fails to load with it.
+- A worker an extension starts (`new Worker(...)`) resolves Pi's names as Node does: from the copy installed beside its
+  modules, or not at all.
+
 ## Compatibility checklist
 
 These are the rules for any code bundled into a single executable. Most plugins already follow them.
@@ -344,7 +377,8 @@ These are the rules for any code bundled into a single executable. Most plugins 
 `gen-plugin-manifest.mjs` also take the older names Pi's loader takes: [what it copies](#what-it-copies)). List these as
 `peerDependencies` (as Pi's [package guide](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/packages.md)
 requires), not as `dependencies`. The build resolves them to Pi's own modules and leaves out any copy found in the plugin's
-`node_modules`. A second copy would mean duplicate classes and registries.
+`node_modules`. A second copy would mean duplicate classes and registries. How an extension loaded from its files gets these
+packages: [Pi's packages in an extension's modules](#pis-packages-in-an-extensions-modules).
 
 **Use static imports.** The bundler follows `import x from "./file.ts"` and `await import("./file.ts")` with a literal path. It
 cannot follow an import or `require()` of a path computed at run time. Replace

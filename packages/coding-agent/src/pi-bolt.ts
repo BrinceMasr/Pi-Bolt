@@ -6,9 +6,9 @@
  * was built for, scripts/runtime-stamp.sh, when known). In every other build it is undefined and nothing here changes what Pi
  * does.
  */
-import { readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 
 declare const PIBOLT_BUILD: string | undefined;
 
@@ -85,6 +85,8 @@ export function piBoltInstallerProcess(installerFile?: string): { command: strin
 		],
 	};
 }
+/** How an npm install of Pi-Bolt is updated: npm runs the package's install script only when allowed (README). */
+export const PIBOLT_NPM_UPDATE_COMMAND = "npm install -g --allow-scripts=pi-bolt pi-bolt@latest";
 export const PIBOLT_RELEASES_URL = "https://github.com/opensec-git/Pi-Bolt/releases";
 /** The key releases' SHA256SUMS are signed with (keys/release.pub; the installers carry it too). */
 export const PIBOLT_RELEASE_KEY = `-----BEGIN PUBLIC KEY-----
@@ -286,6 +288,64 @@ export function piBoltInstallDir(): string | undefined {
 	return /^pi-bolt-(linux|darwin|win32)-/i.test(basename(variantDir)) ? dirname(variantDir) : undefined;
 }
 
+/** A `pi-bolt` on PATH, and where it leads. */
+export interface PiBoltPathEntry {
+	path: string;
+	real: string;
+}
+
+/** Every `pi-bolt` on PATH, in PATH's order, with where each leads. */
+export function piBoltOnPath(env: NodeJS.ProcessEnv = process.env): PiBoltPathEntry[] {
+	const names = process.platform === "win32" ? ["pi-bolt.exe", "pi-bolt.cmd", "pi-bolt.ps1", "pi-bolt"] : ["pi-bolt"];
+	const seen = new Set<string>();
+	const entries: PiBoltPathEntry[] = [];
+	for (const dir of (env.PATH ?? env.Path ?? "").split(delimiter)) {
+		if (!dir) continue;
+		for (const name of names) {
+			const path = join(dir, name);
+			try {
+				if (!statSync(path).isFile()) continue;
+			} catch {
+				continue;
+			}
+			const real = npmShimTarget(path) ?? realPathOf(path);
+			if (seen.has(real)) continue;
+			seen.add(real);
+			entries.push({ path, real });
+		}
+	}
+	return entries;
+}
+
+/**
+ * What a shim npm made on Windows starts: pi-bolt.cmd, pi-bolt.ps1 and pi-bolt (for Git Bash) in npm's global folder are
+ * scripts that run node_modules\pi-bolt\bin\pi-bolt.exe beside them, which no link leads to.
+ */
+function npmShimTarget(path: string): string | undefined {
+	if (process.platform !== "win32" || /\.exe$/i.test(path)) return undefined;
+	const target = join(dirname(path), "node_modules", "pi-bolt", "bin", "pi-bolt.exe");
+	return existsSync(target) ? realPathOf(target) : undefined;
+}
+
+/**
+ * The build folder a `pi-bolt` command starts, from where the command leads (`real`): the folder of that executable, or for the
+ * start command install.sh writes on Linux x86-64 (<install>/pi-bolt-linux-x64.start, which starts that build's pi-start or
+ * pi), that build's folder.
+ */
+export function piBoltCommandFolder(real: string): string {
+	return /[\\/]pi-bolt-linux-[a-z0-9-]+\.start$/.test(real) ? real.slice(0, -".start".length) : dirname(real);
+}
+
+/**
+ * Whether the installer put the installation in `installDir` where it is: its own folder (~/.pi-bolt, or PIBOLT_INSTALL), or
+ * a `pi-bolt` on PATH that leads to the build's folder `folder`. Anything else is an archive unpacked by hand.
+ */
+export function piBoltInstalledByInstaller(installDir: string, folder: string): boolean {
+	const defaults = [join(homedir(), ".pi-bolt"), process.env.PIBOLT_INSTALL].filter((dir): dir is string => !!dir);
+	if (defaults.some((dir) => realPathOf(dir) === realPathOf(installDir))) return true;
+	return piBoltOnPath().some((entry) => piBoltCommandFolder(entry.real) === folder);
+}
+
 /**
  * The installers' variables an update passes on from the user's environment: which releases updates take, where the npm
  * registry is (what comes from it is checked against the signed checksums), how many connections, where `pi-bolt` is linked,
@@ -324,10 +384,19 @@ export function piBoltUpdateEnvironment(version: string): NodeJS.ProcessEnv {
 	};
 }
 
-/** The JIT build for the CPU of `variant`: x64-jit for x64 and x64-baseline, arm64-jit for arm64. */
+/** The JIT build for the CPU of `variant`: x64-jit for x64 and x64-baseline, x64-musl-jit for the musl builds, arm64-jit for arm64. */
 export function piBoltJitVariant(variant: string = PIBOLT?.variant ?? "x64"): string {
 	if (variant.endsWith("-jit")) return variant;
+	if (variant.startsWith("x64-musl")) return "x64-musl-jit";
 	return variant.startsWith("arm64") ? "arm64-jit" : "x64-jit";
+}
+
+/**
+ * The platform as release files name it: linux-x64, darwin-arm64, and linux-x64-musl for a build for musl (Alpine), whose
+ * variants are x64-musl, x64-musl-baseline and x64-musl-jit.
+ */
+export function piBoltReleasePlatform(variant: string = PIBOLT?.variant ?? "x64"): string {
+	return `${process.platform}-${process.arch}${variant.startsWith("x64-musl") ? "-musl" : ""}`;
 }
 
 /**

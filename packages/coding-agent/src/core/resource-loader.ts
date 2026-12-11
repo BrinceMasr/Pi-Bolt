@@ -1,15 +1,15 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { detectCapabilities, getTerminalColorMode, type TerminalColorMode } from "@earendil-works/pi-tui";
-import chalk from "chalk";
 import { COMMAND_NAME, CONFIG_DIR_NAME } from "../config.ts";
 import { loadThemeFromPath, type Theme } from "../modes/interactive/theme/theme.ts";
+import { chalk } from "../utils/lazy-packages.ts";
 import type { ResourceDiagnostic } from "./diagnostics.ts";
 
 export type { ResourceCollision, ResourceDiagnostic } from "./diagnostics.ts";
 
 import { PIBOLT } from "../pi-bolt.ts";
-import { canonicalizePath, isLocalPath, resolvePath } from "../utils/paths.ts";
+import { canonicalizePath, isLocalPath, isPathWithin, pathsEqual, resolvePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
 import { createEventBus, type EventBus } from "./event-bus.ts";
 import {
@@ -28,18 +28,27 @@ import type {
 import { findGitPaths } from "./footer-data-provider.ts";
 import {
 	DefaultPackageManager,
+	type PackageCommandOutput,
 	type PackageInstallFailure,
 	type PathMetadata,
+	type ProgressCallback,
 	type ResolvedResource,
 } from "./package-manager.ts";
-import type { PromptTemplate } from "./prompt-templates.ts";
-import { loadPromptTemplates } from "./prompt-templates.ts";
+import {
+	listPromptTemplates,
+	loadPromptTemplateFiles,
+	type PromptTemplate,
+	type PromptTemplateFile,
+	type PromptTemplateListing,
+} from "./prompt-templates.ts";
+import { ResourcePathKeys } from "./resource-path-keys.ts";
 import { SettingsManager } from "./settings-manager.ts";
 import type { Skill } from "./skills.ts";
 import { loadSkills } from "./skills.ts";
 import {
 	BUILTIN_PATH_PREFIX,
 	createSourceInfo,
+	getResourcePathKey,
 	getSyntheticPathSource,
 	isSyntheticPath,
 	type SourceInfo,
@@ -187,6 +196,12 @@ export interface ResourceLoader {
 	getExtensions(): LoadExtensionsResult;
 	getSkills(): { skills: Skill[]; diagnostics: ResourceDiagnostic[] };
 	getPrompts(): { prompts: PromptTemplate[]; diagnostics: ResourceDiagnostic[] };
+	/**
+	 * The prompt templates' names, files and sources, for a listing drawn before anything needs their content: getPrompts'
+	 * result once it has loaded them (`loaded`), otherwise what loading them is expected to give without reading a file
+	 * (it differs only for a file that cannot be read or parsed).
+	 */
+	getPromptFiles?(): { prompts: PromptTemplateFile[]; diagnostics: ResourceDiagnostic[]; loaded: boolean };
 	getThemes(): { themes: Theme[]; diagnostics: ResourceDiagnostic[] };
 	getAgentsFiles(): { agentsFiles: Array<{ path: string; content: string }> };
 	getSystemPrompt(): string | undefined;
@@ -252,12 +267,12 @@ function findShadowedContextFile(cwd: string): string | undefined {
 	const mainRepoRoot = dirname(commonGitDir);
 	// False for an ordinary repo, where the two are the same dir, and for a sibling
 	// worktree (`git worktree add ../feat`), whose main repo is not an ancestor.
-	if (!worktreeRoot.startsWith(`${mainRepoRoot}${sep}`)) return undefined;
+	if (!isPathWithin(mainRepoRoot, worktreeRoot) || pathsEqual(worktreeRoot, mainRepoRoot)) return undefined;
 	// dirname of the common git dir is the main worktree root only when that dir is
 	// itself checked out from the same repo. In a bare layout (`proj/.bare` +
 	// `proj/main`) it is just the directory holding `.bare`, which tracks nothing; a
 	// submodule's gitdir has no `commondir`, so it lands under `.git/modules`.
-	if (canonicalizePath(join(mainRepoRoot, ".git")) !== commonGitDir) return undefined;
+	if (!pathsEqual(canonicalizePath(join(mainRepoRoot, ".git")), commonGitDir)) return undefined;
 	const worktreeContextFile = loadContextFileFromDir(worktreeRoot);
 	return worktreeContextFile ? join(mainRepoRoot, basename(worktreeContextFile.path)) : undefined;
 }
@@ -290,7 +305,7 @@ export function loadProjectContextFiles(options: {
 		const isShadowed =
 			shadowedContextFile !== undefined &&
 			contextFile !== null &&
-			join(canonicalizePath(currentDir), basename(contextFile.path)) === shadowedContextFile;
+			pathsEqual(join(canonicalizePath(currentDir), basename(contextFile.path)), shadowedContextFile);
 		if (contextFile && !isShadowed && !seenPaths.has(contextFile.path)) {
 			ancestorContextFiles.unshift(contextFile);
 			seenPaths.add(contextFile.path);
@@ -311,6 +326,10 @@ export interface DefaultResourceLoaderOptions {
 	agentDir: string;
 	settingsManager?: SettingsManager;
 	eventBus?: EventBus;
+	/** Where git and npm output goes when packages are installed or refreshed. Default `inherit`. */
+	packageCommandOutput?: PackageCommandOutput;
+	/** Called when packages are installed or refreshed, e.g. to show `Installing npm:foo...`. */
+	onPackageProgress?: ProgressCallback;
 	additionalExtensionPaths?: string[];
 	additionalSkillPaths?: string[];
 	additionalPromptTemplatePaths?: string[];
@@ -402,6 +421,12 @@ export class DefaultResourceLoader implements ResourceLoader {
 	private extensionThemeSourceInfos: Map<string, SourceInfo>;
 	private resourceMetadataByPath: Map<string, PathMetadata>;
 	private lastPromptPaths: string[];
+	/** The prompt templates are read at their first use (getPrompts), not by reload or extendResources. */
+	private promptsPending: boolean;
+	/** What getPromptFiles listed while the templates were pending: loading reads these files. */
+	private promptListing?: PromptTemplateListing;
+	/** The last pass was reload's, which reports explicit prompt paths that do not exist. */
+	private reportMissingPromptPaths: boolean;
 	private lastThemePaths: string[];
 	private loaded: boolean;
 
@@ -418,7 +443,9 @@ export class DefaultResourceLoader implements ResourceLoader {
 			agentDir: this.agentDir,
 			settingsManager: this.settingsManager,
 			builtinExtensions: [...this.builtinExtensions.keys()],
+			commandOutput: options.packageCommandOutput,
 		});
+		this.packageManager.setProgressCallback(options.onPackageProgress);
 		this.additionalExtensionPaths = options.additionalExtensionPaths ?? [];
 		this.additionalSkillPaths = options.additionalSkillPaths ?? [];
 		this.additionalPromptTemplatePaths = options.additionalPromptTemplatePaths ?? [];
@@ -455,6 +482,8 @@ export class DefaultResourceLoader implements ResourceLoader {
 		this.extensionThemeSourceInfos = new Map();
 		this.resourceMetadataByPath = new Map();
 		this.lastPromptPaths = [];
+		this.promptsPending = false;
+		this.reportMissingPromptPaths = false;
 		this.lastThemePaths = [];
 		this.loaded = false;
 	}
@@ -468,7 +497,30 @@ export class DefaultResourceLoader implements ResourceLoader {
 	}
 
 	getPrompts(): { prompts: PromptTemplate[]; diagnostics: ResourceDiagnostic[] } {
+		this.loadPendingPrompts();
 		return { prompts: this.prompts, diagnostics: this.promptDiagnostics };
+	}
+
+	getPromptFiles(): { prompts: PromptTemplateFile[]; diagnostics: ResourceDiagnostic[]; loaded: boolean } {
+		// An override takes loaded templates, so its result cannot be known without loading them.
+		if (!this.promptsPending || this.promptsOverride) {
+			return { ...this.getPrompts(), loaded: true };
+		}
+		this.promptListing ??= this.listPrompts();
+		const files = this.promptListing.flatMap((item) => ("file" in item ? [item.file] : []));
+		const deduped = this.dedupePrompts(files);
+		const diagnostics = [
+			...this.promptListing.flatMap((item) => ("diagnostic" in item ? [item.diagnostic] : [])),
+			...deduped.diagnostics,
+		];
+		if (this.reportMissingPromptPaths) {
+			this.addMissingPromptPathDiagnostics(diagnostics);
+		}
+		return {
+			prompts: deduped.prompts.map((prompt) => this.withPromptSourceInfo(prompt, this.resourceMetadataByPath)),
+			diagnostics,
+			loaded: false,
+		};
 	}
 
 	getThemes(): { themes: Theme[]; diagnostics: ResourceDiagnostic[] } {
@@ -511,11 +563,13 @@ export class DefaultResourceLoader implements ResourceLoader {
 		}
 
 		if (skillPaths.length > 0) {
+			const pathKeys = new ResourcePathKeys();
 			this.lastSkillPaths = this.mergePaths(
 				this.lastSkillPaths,
 				skillPaths.map((entry) => entry.path),
+				pathKeys,
 			);
-			this.updateSkillsFromPaths(this.lastSkillPaths, this.resourceMetadataByPath);
+			this.updateSkillsFromPaths(this.lastSkillPaths, this.resourceMetadataByPath, pathKeys);
 		}
 
 		if (promptPaths.length > 0) {
@@ -523,7 +577,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 				this.lastPromptPaths,
 				promptPaths.map((entry) => entry.path),
 			);
-			this.updatePromptsFromPaths(this.lastPromptPaths, this.resourceMetadataByPath);
+			this.deferPrompts(false);
 		}
 
 		if (themePaths.length > 0) {
@@ -559,9 +613,12 @@ export class DefaultResourceLoader implements ResourceLoader {
 
 		// reload() preserves SettingsManager.projectTrusted and reloads settings for that trust state.
 		await this.settingsManager.reload();
-		const resolvedPaths = await this.packageManager.resolve();
+		// One realpath per resource at most for this pass (resource-path-keys.ts).
+		const pathKeys = new ResourcePathKeys();
+		const resolvedPaths = await this.packageManager.resolve(undefined, pathKeys);
 		const cliExtensionPaths = await this.packageManager.resolveExtensionSources(this.additionalExtensionPaths, {
 			temporary: true,
+			pathKeys,
 		});
 		const installWarnings = collectPackageInstallWarnings(
 			resolvedPaths.installFailures,
@@ -612,7 +669,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 		const cliEnabledThemes = getEnabledPaths(cliExtensionPaths.themes);
 
 		const extensionPaths = (
-			this.noExtensions ? cliEnabledExtensions : this.mergePaths(cliEnabledExtensions, enabledExtensions)
+			this.noExtensions ? cliEnabledExtensions : this.mergePaths(cliEnabledExtensions, enabledExtensions, pathKeys)
 		).filter(
 			(path) =>
 				!path.startsWith(BUILTIN_PATH_PREFIX) ||
@@ -634,11 +691,11 @@ export class DefaultResourceLoader implements ResourceLoader {
 		this.applyExtensionSourceInfo(this.extensionsResult.extensions, metadataByPath);
 
 		const skillPaths = this.noSkills
-			? this.mergePaths(cliEnabledSkills, this.additionalSkillPaths)
-			: this.mergePaths([...cliEnabledSkills, ...enabledSkills], this.additionalSkillPaths);
+			? this.mergePaths(cliEnabledSkills, this.additionalSkillPaths, pathKeys)
+			: this.mergePaths([...cliEnabledSkills, ...enabledSkills], this.additionalSkillPaths, pathKeys);
 
 		this.lastSkillPaths = skillPaths;
-		this.updateSkillsFromPaths(skillPaths, metadataByPath);
+		this.updateSkillsFromPaths(skillPaths, metadataByPath, pathKeys);
 		for (const p of this.additionalSkillPaths) {
 			if (isLocalPath(p)) {
 				const resolved = this.resolveResourcePath(p);
@@ -649,27 +706,16 @@ export class DefaultResourceLoader implements ResourceLoader {
 		}
 
 		const promptPaths = this.noPromptTemplates
-			? this.mergePaths(cliEnabledPrompts, this.additionalPromptTemplatePaths)
-			: this.mergePaths([...cliEnabledPrompts, ...enabledPrompts], this.additionalPromptTemplatePaths);
+			? this.mergePaths(cliEnabledPrompts, this.additionalPromptTemplatePaths, pathKeys)
+			: this.mergePaths([...cliEnabledPrompts, ...enabledPrompts], this.additionalPromptTemplatePaths, pathKeys);
 
 		this.lastPromptPaths = promptPaths;
-		this.updatePromptsFromPaths(promptPaths, metadataByPath);
-		for (const p of this.additionalPromptTemplatePaths) {
-			if (isLocalPath(p)) {
-				const resolved = this.resolveResourcePath(p);
-				if (!existsSync(resolved) && !this.promptDiagnostics.some((d) => d.path === resolved)) {
-					this.promptDiagnostics.push({
-						type: "error",
-						message: "Prompt template path does not exist",
-						path: resolved,
-					});
-				}
-			}
-		}
+		// Prompt templates are not part of the system prompt: they are read when something first asks for them.
+		this.deferPrompts(true);
 
 		const themePaths = this.noThemes
-			? this.mergePaths(cliEnabledThemes, this.additionalThemePaths)
-			: this.mergePaths([...cliEnabledThemes, ...enabledThemes], this.additionalThemePaths);
+			? this.mergePaths(cliEnabledThemes, this.additionalThemePaths, pathKeys)
+			: this.mergePaths([...cliEnabledThemes, ...enabledThemes], this.additionalThemePaths, pathKeys);
 
 		this.lastThemePaths = themePaths;
 		this.updateThemesFromPaths(themePaths, metadataByPath);
@@ -756,6 +802,10 @@ export class DefaultResourceLoader implements ResourceLoader {
 		return isSyntheticPath(path) ? path : resolvePath(path, this.cwd, { normalizeUnicodeSpaces: true });
 	}
 
+	private getExtensionPathKey(path: string): string {
+		return getResourcePathKey(this.resolveExtensionLoadPath(path));
+	}
+
 	/** Load extension paths: files from disk and `builtin:<name>` paths from the built-in extensions. */
 	private async loadExtensionPaths(paths: string[], runtime?: ExtensionRuntime): Promise<LoadExtensionsResult> {
 		const isBuiltinPath = (path: string) => path.startsWith(BUILTIN_PATH_PREFIX);
@@ -798,26 +848,26 @@ export class DefaultResourceLoader implements ResourceLoader {
 		const preloadedByPath = new Map(
 			preloaded
 				.filter((extension) => !extension.path.startsWith("<inline:"))
-				.map((extension) => [extension.resolvedPath, extension]),
+				.map((extension) => [getResourcePathKey(extension.resolvedPath), extension]),
 		);
 		const failedPreloadPaths = new Set(
-			(preTrustExtensions?.errors ?? []).map((error) => this.resolveExtensionLoadPath(error.path)),
+			(preTrustExtensions?.errors ?? []).map((error) => this.getExtensionPathKey(error.path)),
 		);
 		const remainingPaths = extensionPaths.filter((path) => {
-			const resolvedPath = this.resolveExtensionLoadPath(path);
-			return !preloadedByPath.has(resolvedPath) && !failedPreloadPaths.has(resolvedPath);
+			const pathKey = this.getExtensionPathKey(path);
+			return !preloadedByPath.has(pathKey) && !failedPreloadPaths.has(pathKey);
 		});
 		const remainingExtensions = await this.loadExtensionPaths(remainingPaths, preTrustExtensions?.runtime);
 		const loadedByPath = new Map(preloadedByPath);
 		for (const extension of remainingExtensions.extensions) {
-			loadedByPath.set(extension.resolvedPath, extension);
+			loadedByPath.set(getResourcePathKey(extension.resolvedPath), extension);
 		}
 
 		const inlineExtensions = preTrustExtensions
 			? { extensions: preloaded.filter((extension) => extension.path.startsWith("<inline:")), errors: [] }
 			: await this.loadExtensionFactories(remainingExtensions.runtime);
 		const orderedExtensions = extensionPaths
-			.map((path) => loadedByPath.get(this.resolveExtensionLoadPath(path)))
+			.map((path) => loadedByPath.get(this.getExtensionPathKey(path)))
 			.filter((extension): extension is Extension => extension !== undefined);
 		orderedExtensions.push(...inlineExtensions.extensions);
 
@@ -878,7 +928,11 @@ export class DefaultResourceLoader implements ResourceLoader {
 		});
 	}
 
-	private updateSkillsFromPaths(skillPaths: string[], metadataByPath?: Map<string, PathMetadata>): void {
+	private updateSkillsFromPaths(
+		skillPaths: string[],
+		metadataByPath: Map<string, PathMetadata>,
+		pathKeys: ResourcePathKeys,
+	): void {
 		let skillsResult: { skills: Skill[]; diagnostics: ResourceDiagnostic[] };
 		if (this.noSkills && skillPaths.length === 0) {
 			skillsResult = { skills: [], diagnostics: [] };
@@ -888,6 +942,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 				agentDir: this.agentDir,
 				skillPaths,
 				includeDefaults: false,
+				pathKeys,
 			});
 		}
 		const resolvedSkills = this.skillsOverride ? this.skillsOverride(skillsResult) : skillsResult;
@@ -901,32 +956,69 @@ export class DefaultResourceLoader implements ResourceLoader {
 		this.skillDiagnostics = resolvedSkills.diagnostics;
 	}
 
-	private updatePromptsFromPaths(promptPaths: string[], metadataByPath?: Map<string, PathMetadata>): void {
-		let promptsResult: { prompts: PromptTemplate[]; diagnostics: ResourceDiagnostic[] };
-		if (this.noPromptTemplates && promptPaths.length === 0) {
-			promptsResult = { prompts: [], diagnostics: [] };
-		} else {
-			const loaded = loadPromptTemplates({
-				cwd: this.cwd,
-				agentDir: this.agentDir,
-				promptPaths,
-				includeDefaults: false,
-			});
-			const deduped = this.dedupePrompts(loaded.templates);
-			promptsResult = {
-				prompts: deduped.prompts,
-				diagnostics: [...loaded.diagnostics, ...deduped.diagnostics],
-			};
-		}
+	/** Leaves the prompt templates of lastPromptPaths to be read at their first use. */
+	private deferPrompts(reportMissingPaths: boolean): void {
+		this.promptsPending = true;
+		this.promptListing = undefined;
+		this.reportMissingPromptPaths = reportMissingPaths;
+	}
+
+	private loadPendingPrompts(): void {
+		if (!this.promptsPending) return;
+		this.promptsPending = false;
+		const listing = this.promptListing ?? this.listPrompts();
+		this.promptListing = undefined;
+		const loaded = loadPromptTemplateFiles(listing);
+		const deduped = this.dedupePrompts(loaded.templates);
+		const promptsResult = {
+			prompts: deduped.prompts,
+			diagnostics: [...loaded.diagnostics, ...deduped.diagnostics],
+		};
 		const resolvedPrompts = this.promptsOverride ? this.promptsOverride(promptsResult) : promptsResult;
-		this.prompts = resolvedPrompts.prompts.map((prompt) => ({
+		this.prompts = resolvedPrompts.prompts.map((prompt) =>
+			this.withPromptSourceInfo(prompt, this.resourceMetadataByPath),
+		);
+		this.promptDiagnostics = resolvedPrompts.diagnostics;
+		if (this.reportMissingPromptPaths) {
+			this.addMissingPromptPathDiagnostics(this.promptDiagnostics);
+		}
+	}
+
+	private listPrompts(): PromptTemplateListing {
+		if (this.noPromptTemplates && this.lastPromptPaths.length === 0) {
+			return [];
+		}
+		return listPromptTemplates({
+			cwd: this.cwd,
+			agentDir: this.agentDir,
+			promptPaths: this.lastPromptPaths,
+			includeDefaults: false,
+		});
+	}
+
+	private withPromptSourceInfo<T extends PromptTemplateFile>(prompt: T, metadataByPath: Map<string, PathMetadata>): T {
+		return {
 			...prompt,
 			sourceInfo:
 				this.findSourceInfoForPath(prompt.filePath, this.extensionPromptSourceInfos, metadataByPath) ??
 				prompt.sourceInfo ??
 				this.getDefaultSourceInfoForPath(prompt.filePath),
-		}));
-		this.promptDiagnostics = resolvedPrompts.diagnostics;
+		};
+	}
+
+	private addMissingPromptPathDiagnostics(diagnostics: ResourceDiagnostic[]): void {
+		for (const p of this.additionalPromptTemplatePaths) {
+			if (isLocalPath(p)) {
+				const resolved = this.resolveResourcePath(p);
+				if (!existsSync(resolved) && !diagnostics.some((d) => d.path === resolved)) {
+					diagnostics.push({
+						type: "error",
+						message: "Prompt template path does not exist",
+						path: resolved,
+					});
+				}
+			}
+		}
 	}
 
 	private updateThemesFromPaths(themePaths: string[], metadataByPath?: Map<string, PathMetadata>): void {
@@ -986,11 +1078,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 		const normalizedResourcePath = resolve(resourcePath);
 		if (extraSourceInfos) {
 			for (const [sourcePath, sourceInfo] of extraSourceInfos.entries()) {
-				const normalizedSourcePath = resolve(sourcePath);
-				if (
-					normalizedResourcePath === normalizedSourcePath ||
-					normalizedResourcePath.startsWith(`${normalizedSourcePath}${sep}`)
-				) {
+				if (isPathWithin(sourcePath, normalizedResourcePath)) {
 					return { ...sourceInfo, path: resourcePath };
 				}
 			}
@@ -1003,11 +1091,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 			}
 
 			for (const [sourcePath, metadata] of metadataByPath.entries()) {
-				const normalizedSourcePath = resolve(sourcePath);
-				if (
-					normalizedResourcePath === normalizedSourcePath ||
-					normalizedResourcePath.startsWith(`${normalizedSourcePath}${sep}`)
-				) {
+				if (isPathWithin(sourcePath, normalizedResourcePath)) {
 					return createSourceInfo(resourcePath, metadata);
 				}
 			}
@@ -1062,15 +1146,19 @@ export class DefaultResourceLoader implements ResourceLoader {
 		};
 	}
 
-	private mergePaths(primary: string[], additional: string[]): string[] {
+	private mergePaths(primary: string[], additional: string[], pathKeys = new ResourcePathKeys()): string[] {
+		const paths = [...primary, ...additional];
+		// (One path has nothing to be a duplicate of: no realpath for it, about 0.17 M instructions.)
+		if (paths.length === 1) return [this.resolveResourcePath(paths[0])];
 		const merged: string[] = [];
 		const seen = new Set<string>();
+		const resolvedPaths = paths.map((p) => this.resolveResourcePath(p));
+		pathKeys.prepare(resolvedPaths);
 
-		for (const p of [...primary, ...additional]) {
-			const resolved = this.resolveResourcePath(p);
-			const canonicalPath = canonicalizePath(resolved);
-			if (seen.has(canonicalPath)) continue;
-			seen.add(canonicalPath);
+		for (const resolved of resolvedPaths) {
+			const pathKey = pathKeys.keyOf(resolved);
+			if (seen.has(pathKey)) continue;
+			seen.add(pathKey);
 			merged.push(resolved);
 		}
 
@@ -1198,8 +1286,10 @@ export class DefaultResourceLoader implements ResourceLoader {
 		return { extensions, errors };
 	}
 
-	private dedupePrompts(prompts: PromptTemplate[]): { prompts: PromptTemplate[]; diagnostics: ResourceDiagnostic[] } {
-		const seen = new Map<string, PromptTemplate>();
+	private dedupePrompts<T extends PromptTemplateFile>(
+		prompts: T[],
+	): { prompts: T[]; diagnostics: ResourceDiagnostic[] } {
+		const seen = new Map<string, T>();
 		const diagnostics: ResourceDiagnostic[] = [];
 
 		for (const prompt of prompts) {
